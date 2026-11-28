@@ -27,6 +27,8 @@ pub enum K {
     NsAddFlow,
     NsRollback,
     NsLoopIter,
+    NsResim,
+    NsRollbackFlows,
 }
 const NAMES: [&str; NK] = [
     "recv (waiting for ranks)",
@@ -47,8 +49,10 @@ const NAMES: [&str; NK] = [
     "    ns: add_flow",
     "    ns: rollback_to",
     "    ns: loop iterations",
+    "  re-simulation after rollback",
+    "  flows revived per rollback (count)",
 ];
-const NK: usize = 18;
+const NK: usize = 20;
 static NS: [AtomicU64; NK] = [const { AtomicU64::new(0) }; NK];
 static N: [AtomicU64; NK] = [const { AtomicU64::new(0) }; NK];
 
@@ -67,6 +71,13 @@ impl Drop for Guard {
         N[self.0 as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
+/// Add `n` to a counter's call count without timing anything.
+pub fn count(k: K, n: u64) {
+    if enabled() {
+        N[k as usize].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
 #[inline]
 pub fn time(k: K) -> Option<Guard> {
     if enabled() {

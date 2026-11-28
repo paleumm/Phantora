@@ -31,7 +31,8 @@ pub const LOOPBACK_SPEED_GBPS: u64 = 400; // 400Gbps
 pub enum OnEventResult {
     SimulationFinished,
     Ok,
-    Rollback(Vec<TraceRecord>),
+    /// Tokens of the flows the rollback revived (running again, so they finish again later).
+    Rollback(Vec<Option<Token>>),
 }
 
 /// The simulator driver API
@@ -578,11 +579,9 @@ impl<'a> Executor<'a> for Simulator {
                     let affected_flows = self.state.rollback_to(self.ts, min_ts);
                     drop(t_rb);
                     self.ts = min_ts;
-                    let mut ret = Vec::new();
-                    for fs in affected_flows {
-                        let f = fs.borrow();
-                        ret.push(TraceRecord::new(f.ts, f.flow.clone(), None));
-                    }
+                    // Only the tokens: copying each revived Flow (with its host names) cost an
+                    // allocation per flow, hundreds per rollback.
+                    let ret = affected_flows.iter().map(|fs| fs.borrow().flow.token).collect();
                     return OnEventResult::Rollback(ret);
                 }
             }

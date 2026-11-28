@@ -53,6 +53,10 @@ Simulator (phantora/)
     16 layers on 128 simulated H100s: 639 -> 466 s of simulation, same step times.
   - Profiling counters (netsim::prof, re-exported as phantora::prof): wall time per
     part of the server loop and the network model, printed when PHANTORA_PROFILE is set.
+  - Rollbacks (results unchanged): netsim reports the flows a rollback revived by
+    token instead of copying each Flow, and the event queue tracks them in a set of
+    tokens instead of a set of Flows (hundreds of flows per rollback; 405B-shape
+    16-layer run: flow arrivals 90 -> 60 s).
 
 Tests and tools (tests/)
   - phantora_utils.py: mark_step(); optional skewed MoE routing for Megatron
