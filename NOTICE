@@ -60,6 +60,17 @@ Simulator (phantora/)
   - netsim complete_flows (results unchanged): when no flow completed in a step, the
     filters over running flows and every link's flows are skipped (they would remove
     nothing); 405B-shape 16-layer run: 86 -> 69 s.
+  - Network model groups (step times identical on runs without rollbacks, within
+    run-to-run spread on the others): flows are kept in groups that share no links,
+    each with its own clock, and a flow arriving in a group's past rolls back that
+    group only (max-min rates only couple flows that share links). The server passes
+    a horizon (no flow starts before it); completed flows that ended before it are
+    dropped and empty groups freed. PHANTORA_NETSIM_GROUPS=0 keeps one group.
+    Design and measurements: phantora/netsim/GROUPS.md. 405B-shape 16-layer run:
+    255 -> 177 s of simulation, rollbacks revive about 23 flows instead of 186.
+  - Recorded replay: built with PHANTORA_NETSIM_RECORD=<path>, the network model
+    records every call from the server and its result; netsim_replay feeds a
+    recording to a fresh model and compares every result and completion time.
 
 Tests and tools (tests/)
   - phantora_utils.py: mark_step(); optional skewed MoE routing for Megatron
