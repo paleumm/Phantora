@@ -57,6 +57,9 @@ Simulator (phantora/)
     token instead of copying each Flow, and the event queue tracks them in a set of
     tokens instead of a set of Flows (hundreds of flows per rollback; 405B-shape
     16-layer run: flow arrivals 90 -> 60 s).
+  - netsim complete_flows (results unchanged): when no flow completed in a step, the
+    filters over running flows and every link's flows are skipped (they would remove
+    nothing); 405B-shape 16-layer run: 86 -> 69 s.
 
 Tests and tools (tests/)
   - phantora_utils.py: mark_step(); optional skewed MoE routing for Megatron

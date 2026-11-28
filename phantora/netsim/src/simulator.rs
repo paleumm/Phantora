@@ -1090,6 +1090,10 @@ impl NetState {
             }
         });
 
+        // Nothing completed: the filters below would remove nothing (and keep every order).
+        if comp_flows.is_empty() {
+            return comp_flows;
+        }
         self.running_flows.retain(|f| !f.borrow().completed());
 
         // finish and filter link flows
