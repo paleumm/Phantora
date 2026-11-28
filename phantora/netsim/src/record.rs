@@ -43,6 +43,10 @@ pub enum Call {
         flow: Flow,
         new_ts: Timestamp,
     },
+    /// The earliest time any future flow can start, from the server.
+    Horizon {
+        ts: Timestamp,
+    },
 }
 
 pub struct Recorder {

@@ -388,6 +388,7 @@ pub struct Simulator {
     id_of_cuda: HashMap<(HostId, CudaEvent), EventId>,
     syncing: HashMap<EventId, ResponseId>,
     host_times: HashMap<HostId, HostTime>,
+    hosts_min_tick: u64,
     exited_hosts: HashMap<HostId, i64>,
 
     nccl_unique_id: [u8; 128],
@@ -558,6 +559,7 @@ impl Simulator {
             id_of_cuda: HashMap::new(),
             syncing: HashMap::new(),
             host_times: HashMap::new(),
+            hosts_min_tick: 0,
             exited_hosts: HashMap::new(),
 
             nccl_unique_id: [0u8; 128],
@@ -793,6 +795,15 @@ impl Simulator {
                     }
                 }
             }
+        }
+    }
+
+    /// Refresh the earliest current time over the ranks heard from (for the network model's
+    /// horizon). A stale value is lower, so only conservative; every 16 messages is enough.
+    pub fn refresh_hosts_min(&mut self) {
+        self.hosts_min_tick = self.hosts_min_tick.wrapping_add(1);
+        if self.hosts_min_tick % 16 == 0 {
+            self.queue.hosts_min_us = self.host_times.values().map(|t| t.curr).min().unwrap_or(i64::MAX);
         }
     }
 

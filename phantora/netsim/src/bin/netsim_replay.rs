@@ -11,7 +11,9 @@
 //! After the recording ends, the model is stepped until no flow is left, so flows the
 //! recording completed only later are compared too.
 //!
-//! With the current model, every result must match exactly: that checks the harness.
+//! With PHANTORA_NETSIM_GROUPS=0 (the single-group model that recorded the run) every result
+//! must match exactly: that checks the harness. With groups (default), rollbacks and steps
+//! differ by design; the final completion times are what must agree.
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -37,7 +39,7 @@ fn main() {
 
     let mut input = BufReader::with_capacity(1 << 22, File::open(&args[2]).expect("record file"));
     let started = std::time::Instant::now();
-    let (mut n_arrive, mut n_step, mut n_update) = (0u64, 0u64, 0u64);
+    let (mut n_arrive, mut n_step, mut n_update, mut n_horizon) = (0u64, 0u64, 0u64, 0u64);
     let (mut bad_arrive, mut bad_step) = (0u64, 0u64);
     let mut shown = 0;
     // token -> end time (start + duration) of its last reported completion
@@ -81,7 +83,7 @@ fn main() {
                 };
                 if got != result {
                     bad_arrive += 1;
-                    if shown < 5 {
+                    if shown < 5 && !sim.grouped() {
                         shown += 1;
                         eprintln!("arrival #{n_arrive}: recorded {:?}, got {:?}", short(&result), short(&got));
                     }
@@ -95,7 +97,7 @@ fn main() {
                 note(&mut new_end, &gd);
                 if ev.ts != ts || gk != kind || gd != done {
                     bad_step += 1;
-                    if shown < 5 {
+                    if shown < 5 && !sim.grouped() {
                         shown += 1;
                         eprintln!(
                             "step #{n_step}: recorded ts {ts} {} done, got ts {} {} done",
@@ -109,6 +111,10 @@ fn main() {
             Call::UpdateStart { flow, new_ts } => {
                 n_update += 1;
                 sim.update_flow_start_ts(&flow, new_ts);
+            }
+            Call::Horizon { ts } => {
+                n_horizon += 1;
+                sim.set_horizon(ts);
             }
         }
     }
@@ -144,9 +150,17 @@ fn main() {
     }
     let extra = new_end.keys().filter(|t| !rec_end.contains_key(t)).count();
     println!(
-        "calls: {n_arrive} arrivals, {n_step} steps, {n_update} start-time changes; replayed in {:.1} s",
+        "model: {}; calls: {n_arrive} arrivals, {n_step} steps, {n_update} start-time changes, {n_horizon} horizons; replayed in {:.1} s",
+        if sim.grouped() { "groups" } else { "single group" },
         started.elapsed().as_secs_f64()
     );
+    if let Some(g) = sim.group_stats() {
+        println!(
+            "groups: {} created, {} merged, {} freed, {} max live, {} max flows in one; {} rollbacks reviving {} flows; {} completed flows dropped; {} start-time changes ignored; {} flows before the horizon",
+            g.created, g.merged, g.freed, g.max_live, g.max_flows_in_group, g.rollbacks, g.revived,
+            g.retired_collected, g.ignored_updates, g.horizon_violations
+        );
+    }
     println!("results differing from the recording: {bad_arrive} arrivals, {bad_step} steps; {tail_steps} steps after the recording");
     println!(
         "final completion times: {} flows; {differ} differ (max {max_abs} ns), {differ_us} in another microsecond; {missing} never completed; {extra} not completed in the recording",
