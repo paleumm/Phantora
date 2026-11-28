@@ -111,6 +111,12 @@ impl EventQueue {
         }
     }
 
+    pub fn flush_timeline(&mut self) {
+        if let Some(timeline) = self.timeline.as_mut() {
+            timeline.flush().unwrap();
+        }
+    }
+
     fn record_timeline_action(&mut self, id: EventId, action: Action) {
         // Only save the action in memory when timeline is enabled
         // Action will appear only once in the timeline
@@ -166,7 +172,9 @@ impl EventQueue {
 
                 self.record_timeline_action(id, Action::Communication(flow.clone(), meta.clone()));
 
+                let t_arr = crate::prof::time(crate::prof::K::NetsimArrive);
                 let on_event_result = self.netsim.on_event(netsim::Event::FlowArrive(vec![rec]));
+                drop(t_arr);
 
                 use netsim::simulator::OnEventResult;
                 match on_event_result {
@@ -253,7 +261,9 @@ impl EventQueue {
     }
 
     fn netsim_run_one_step(&mut self, until: Option<i64>) -> (u64, Vec<TraceRecord>) {
+        let t_step = crate::prof::time(crate::prof::K::NetsimStep);
         let app_event = self.netsim.run_one_step(until.map(|x| (x * 1000) as _));
+        drop(t_step);
         match app_event.event {
             netsim::app::AppEventKind::FlowComplete(finished_flows) => {
                 (app_event.ts, finished_flows)

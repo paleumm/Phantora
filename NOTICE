@@ -46,6 +46,13 @@ Simulator (phantora/)
     GPU, with no link between the GPUs. cudaDeviceCanAccessPeer reports no peer
     access, so copies that also cast or are not contiguous are staged by PyTorch
     into such a cudaMemcpyAsync instead of a kernel reading the other GPU.
+  - Server speed (results unchanged): the timeline file is no longer flushed after
+    every record, only when the server has no message waiting (and at each rank's
+    exit), so it is complete whenever the server is idle; replies reuse one connected
+    socket per rank thread instead of a new socket per reply. Llama-3-405B shape with
+    16 layers on 128 simulated H100s: 639 -> 466 s of simulation, same step times.
+  - Profiling counters (netsim::prof, re-exported as phantora::prof): wall time per
+    part of the server loop and the network model, printed when PHANTORA_PROFILE is set.
 
 Tests and tools (tests/)
   - phantora_utils.py: mark_step(); optional skewed MoE routing for Megatron
