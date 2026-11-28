@@ -111,6 +111,12 @@ impl EventQueue {
         }
     }
 
+    pub fn flush_timeline(&mut self) {
+        if let Some(timeline) = self.timeline.as_mut() {
+            timeline.flush().unwrap();
+        }
+    }
+
     fn record_timeline_action(&mut self, id: EventId, action: Action) {
         // Only save the action in memory when timeline is enabled
         // Action will appear only once in the timeline
@@ -166,7 +172,9 @@ impl EventQueue {
 
                 self.record_timeline_action(id, Action::Communication(flow.clone(), meta.clone()));
 
+                let t_arr = crate::prof::time(crate::prof::K::NetsimArrive);
                 let on_event_result = self.netsim.on_event(netsim::Event::FlowArrive(vec![rec]));
+                drop(t_arr);
 
                 use netsim::simulator::OnEventResult;
                 match on_event_result {
@@ -181,25 +189,28 @@ impl EventQueue {
                         log::debug!(
                             "Rollbacked flows: {:?}",
                             rollbacked_flows
-                                .iter()
-                                .map(|f| f.flow.token)
-                                .collect::<Vec<_>>()
                         );
-                        let mut rollbacked_flowset: HashSet<_> =
-                            rollbacked_flows.into_iter().map(|rec| rec.flow).collect();
+                        crate::prof::count(crate::prof::K::NsRollbackFlows, rollbacked_flows.len() as u64);
+                        let _t_resim = crate::prof::time(crate::prof::K::NsResim);
+                        // Keyed by the flow's token (its event id, unique per flow) rather than by the
+                        // whole Flow: same membership, without hashing and comparing the host names.
+                        let mut rollbacked_flowset: HashSet<netsim::Token> = rollbacked_flows
+                            .iter()
+                            .map(|token| token.expect("phantora flows carry a token"))
+                            .collect();
                         let mut new_flow_ended = false;
                         while !rollbacked_flowset.is_empty() {
                             let (app_event_ts, finished_flows) = self.netsim_run_one_step(None);
                             let end_time = (app_event_ts / 1000) as i64;
                             for r in finished_flows {
                                 let event = EventId(r.flow.token.unwrap().0 as _);
-                                rollbacked_flowset.remove(&r.flow);
+                                rollbacked_flowset.remove(&r.flow.token.unwrap());
                                 if r.flow == flow {
                                     log::trace!("r.flow == rec.flow, flow: {:?}", r.flow);
                                     // the flow just added is finished
                                     new_flow_ended = true;
                                     self.end_event(id, time, end_time);
-                                } else if rollbacked_flowset.contains(&r.flow) {
+                                } else if rollbacked_flowset.contains(&r.flow.token.unwrap()) {
                                     self.add_end_time_to(event, end_time);
                                 } else {
                                     assert_eq!(app_event_ts, r.ts + r.dura.unwrap());
@@ -253,7 +264,9 @@ impl EventQueue {
     }
 
     fn netsim_run_one_step(&mut self, until: Option<i64>) -> (u64, Vec<TraceRecord>) {
+        let t_step = crate::prof::time(crate::prof::K::NetsimStep);
         let app_event = self.netsim.run_one_step(until.map(|x| (x * 1000) as _));
+        drop(t_step);
         match app_event.event {
             netsim::app::AppEventKind::FlowComplete(finished_flows) => {
                 (app_event.ts, finished_flows)

@@ -31,7 +31,8 @@ pub const LOOPBACK_SPEED_GBPS: u64 = 400; // 400Gbps
 pub enum OnEventResult {
     SimulationFinished,
     Ok,
-    Rollback(Vec<TraceRecord>),
+    /// Tokens of the flows the rollback revived (running again, so they finish again later).
+    Rollback(Vec<Option<Token>>),
 }
 
 /// The simulator driver API
@@ -359,16 +360,20 @@ impl Simulator {
 
     fn proceed(&mut self, ts_inc: Duration) -> Vec<TraceRecord> {
         // complete some flows
+        let t = crate::prof::time(crate::prof::K::NsCompleteFlows);
         let comp_flows = self.state.complete_flows(self.ts, ts_inc);
+        drop(t);
 
         // start new ready flows
         self.ts += ts_inc;
+        let _t = crate::prof::time(crate::prof::K::NsEmitReady);
         self.state.emit_ready_flows(self.ts);
 
         comp_flows
     }
 
     fn max_min_fairness_converge(&mut self) {
+        let _t = crate::prof::time(crate::prof::K::NsConverge);
         let mut converged = 0;
         let active_flows = self.state.running_flows.len();
         self.state.running_flows.iter().for_each(|f| {
@@ -428,6 +433,7 @@ impl Simulator {
 
     fn max_min_fairness(&mut self, until: Option<Timestamp>) -> AppEventKind {
         loop {
+            drop(crate::prof::time(crate::prof::K::NsLoopIter));
             if self.ts >= until.unwrap_or(Timestamp::max_value()) {
                 break AppEventKind::FlowComplete(vec![]);
             }
@@ -451,6 +457,7 @@ impl Simulator {
             );
             // all FlowStates are converged
 
+            let t_next = crate::prof::time(crate::prof::K::NsNextTime);
             // find the next flow to complete
             let first_complete_time = self
                 .state
@@ -472,6 +479,7 @@ impl Simulator {
                 .expect("running flows, ready flows, and timers are all empty")
                 - self.ts;
 
+            drop(t_next);
             log::trace!("self.ts: {}, ts_inc: {}", self.ts, ts_inc);
             assert!(
                 !(first_complete_time.is_none()
@@ -557,6 +565,7 @@ impl<'a> Executor<'a> for Simulator {
                 assert!(!recs.is_empty(), "No flow arrives.");
                 // 1. find path for each flow and add to current net state
                 for r in &recs {
+                    let _t = crate::prof::time(crate::prof::K::NsAddFlow);
                     self.state.add_flow(
                         r.clone(),
                         &self.cluster,
@@ -566,13 +575,13 @@ impl<'a> Executor<'a> for Simulator {
                 }
                 let min_ts = recs.iter().map(|r| r.ts).min().unwrap_or(self.ts);
                 if min_ts < self.ts / 1000 * 1000 {
+                    let t_rb = crate::prof::time(crate::prof::K::NsRollback);
                     let affected_flows = self.state.rollback_to(self.ts, min_ts);
+                    drop(t_rb);
                     self.ts = min_ts;
-                    let mut ret = Vec::new();
-                    for fs in affected_flows {
-                        let f = fs.borrow();
-                        ret.push(TraceRecord::new(f.ts, f.flow.clone(), None));
-                    }
+                    // Only the tokens: copying each revived Flow (with its host names) cost an
+                    // allocation per flow, hundreds per rollback.
+                    let ret = affected_flows.iter().map(|fs| fs.borrow().flow.token).collect();
                     return OnEventResult::Rollback(ret);
                 }
             }
@@ -1081,6 +1090,10 @@ impl NetState {
             }
         });
 
+        // Nothing completed: the filters below would remove nothing (and keep every order).
+        if comp_flows.is_empty() {
+            return comp_flows;
+        }
         self.running_flows.retain(|f| !f.borrow().completed());
 
         // finish and filter link flows

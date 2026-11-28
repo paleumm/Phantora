@@ -36,11 +36,18 @@ impl Timeline {
     }
 
     pub(crate) fn write(&mut self, rec: &Record) -> io::Result<()> {
+        let _t = crate::prof::time(crate::prof::K::Timeline);
         let len = bincode::serialized_size(rec).unwrap();
         let buf = bincode::serialize(rec).unwrap();
-        self.writer.write(&len.to_be_bytes())?;
-        self.writer.write(&buf)?;
-        self.writer.flush()?;
+        self.writer.write_all(&len.to_be_bytes())?;
+        self.writer.write_all(&buf)?;
         Ok(())
+    }
+
+    /// Records stay in the buffer until this is called: the server calls it whenever it
+    /// has no message waiting and at each rank's exit, so the file is complete whenever
+    /// the server is idle (in particular when the run ends and it is stopped).
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
     }
 }

@@ -5,6 +5,7 @@ pub mod cupti;
 pub mod event_queue;
 pub mod nccl_ops;
 pub mod perf_db;
+pub use netsim::prof;
 pub mod simulator;
 pub mod timeline;
 pub mod torch_call;

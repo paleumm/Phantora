@@ -35,21 +35,45 @@ fn mask_new_host(host: &HostId) {
     }
 }
 
-fn send_response_to(host: &ResponseId, resp: Vec<u8>) {
+fn connect_response_socket(host: &ResponseId) -> Option<UnixDatagram> {
     let send_socket = UnixDatagram::unbound().unwrap();
     let node_socket_path = capi::node_socket_path(host.host.pid, host.tid);
     match send_socket.connect(&node_socket_path) {
-        Ok(_) => {
-            send_socket.send(&resp).unwrap();
-        }
+        Ok(_) => Some(send_socket),
         Err(e) => {
             log::warn!(
                 "Failed to connect to {:?} because {:?}",
                 node_socket_path,
                 e
             );
+            None
         }
     }
+}
+
+thread_local! {
+    // One connected socket per rank thread, reused for every reply: a new socket, a path
+    // lookup and a close per reply cost several system calls on the server's hot path.
+    static RESPONSE_SOCKETS: std::cell::RefCell<HashMap<ResponseId, UnixDatagram>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn send_response_to(host: &ResponseId, resp: Vec<u8>) {
+    let _t = crate::prof::time(crate::prof::K::Send);
+    RESPONSE_SOCKETS.with(|sockets| {
+        let mut sockets = sockets.borrow_mut();
+        if let Some(sock) = sockets.get(host) {
+            if sock.send(&resp).is_ok() {
+                return;
+            }
+            // The rank thread's socket went away (and may have been bound again): reconnect.
+            sockets.remove(host);
+        }
+        if let Some(sock) = connect_response_socket(host) {
+            sock.send(&resp).unwrap();
+            sockets.insert(host.clone(), sock);
+        }
+    });
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2013,8 +2037,13 @@ impl Simulator {
             .push((call, comp_dur));
     }
 
+    pub fn flush_timeline(&mut self) {
+        self.queue.flush_timeline();
+    }
+
     pub fn handle_exit(&mut self, host: ResponseId, curr_time: i64) {
         log::debug!("{:?} exited at {}", host, curr_time);
+        self.queue.flush_timeline();
         self.exited_hosts.insert(host.host, curr_time);
 
         // In record mode, dump the profiled timing caches to the DB. Idempotent

@@ -589,6 +589,7 @@ impl TorchEstimator {
     }
 
     pub fn estimate(&mut self, call: &TorchCallInfo) -> Duration {
+        let _t = crate::prof::time(crate::prof::K::TorchEstimate);
         if let Some(value) = self.compute_cache.get(call) {
             *value
         } else if let TorchCallInfo::Generic { name, .. } = call {

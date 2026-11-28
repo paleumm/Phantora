@@ -131,7 +131,33 @@ fn main_loop() {
     let mut simulator = simulator::Simulator::new(netsim);
 
     loop {
-        let sz = recv_socket.recv(&mut buf).unwrap();
+        phantora::prof::maybe_report();
+        // Take a waiting message without blocking; only when none is waiting, write out the
+        // buffered timeline and then block. The timeline is therefore complete whenever the
+        // server is idle (in particular when a run ends and the server is stopped), and is
+        // not flushed per record while the server is busy.
+        let t_recv = phantora::prof::time(phantora::prof::K::Recv);
+        let sz = {
+            use std::os::fd::AsRawFd;
+            let n = unsafe {
+                libc::recv(
+                    recv_socket.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n >= 0 {
+                n as usize
+            } else {
+                let e = std::io::Error::last_os_error();
+                assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "recv: {e}");
+                simulator.flush_timeline();
+                recv_socket.recv(&mut buf).unwrap()
+            }
+        };
+        drop(t_recv);
+        let t_parse = phantora::prof::time(phantora::prof::K::Parse);
         assert!(sz < buf.len());
         let last = sz - 1;
         let tag = buf[last];
@@ -170,8 +196,10 @@ fn main_loop() {
             panic!("Unknown message tag {}", tag);
         }
 
+        drop(t_parse);
         match message {
             Message::Cuda(msg) => {
+                let _t = phantora::prof::time(phantora::prof::K::Cuda);
                 log::debug!("{:?}", msg);
                 if let Err(e) = simulator.handle_cuda_call(msg) {
                     // To stderr as well as the log: the log alone is invisible when
@@ -183,6 +211,7 @@ fn main_loop() {
                 }
             }
             Message::Torch(callmsg, arg_device) => {
+                let _t = phantora::prof::time(phantora::prof::K::Torch);
                 log::debug!("{:?}", callmsg);
                 let name = callmsg.name.clone();
                 let example = if simulator.wants_torch_example(&name) {
@@ -201,10 +230,12 @@ fn main_loop() {
                 }
             }
             Message::Exit(host, cur) => {
+                let _t = phantora::prof::time(phantora::prof::K::Exit);
                 log::debug!("{:?} exited at {}", host, cur);
                 simulator.handle_exit(host, cur);
             }
         }
+        let _t = phantora::prof::time(phantora::prof::K::Pump);
         simulator.pump_parked_syncs();
     }
 }
