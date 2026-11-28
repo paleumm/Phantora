@@ -115,6 +115,7 @@ impl EventQueue {
         if let Some(timeline) = self.timeline.as_mut() {
             timeline.flush().unwrap();
         }
+        self.netsim.flush_record();
     }
 
     fn record_timeline_action(&mut self, id: EventId, action: Action) {

@@ -203,6 +203,7 @@ impl SimulatorBuilder {
             timers: BinaryHeap::<Box<dyn Timer>>::new(),
             setting: self.setting,
             host_mapping: self.host_mapping.take(),
+            recorder: crate::record::Recorder::from_build(),
         })
     }
 }
@@ -216,6 +217,8 @@ pub struct Simulator {
     // setting
     setting: SimulatorSetting,
     host_mapping: Option<HostMapping>,
+    /// Every call and its result, when built with PHANTORA_NETSIM_RECORD (see `record`).
+    recorder: Option<crate::record::Recorder>,
 }
 
 macro_rules! calc_delta_on_group {
@@ -279,6 +282,7 @@ impl Simulator {
             timers: BinaryHeap::new(),
             setting: SimulatorSetting::default(),
             host_mapping: None,
+            recorder: None,
         }
     }
 
@@ -294,7 +298,17 @@ impl Simulator {
 
     #[inline]
     pub fn update_flow_start_ts(&mut self, flow: &Flow, new_ts_ns: Timestamp) {
+        if let Some(r) = self.recorder.as_mut() {
+            r.write(&crate::record::Call::UpdateStart { flow: flow.clone(), new_ts: new_ts_ns });
+        }
         self.state.update_flow_start_ts(flow, new_ts_ns);
+    }
+
+    /// Write out buffered recorded calls (no-op unless recording).
+    pub fn flush_record(&mut self) {
+        if let Some(r) = self.recorder.as_mut() {
+            r.flush();
+        }
     }
 
     fn register_once(
@@ -554,52 +568,43 @@ impl<'a> Executor<'a> for Simulator {
 
     fn run_one_step(&mut self, until: Option<Timestamp>) -> AppEvent {
         let app_event_kind = self.max_min_fairness(until);
-        AppEvent::new(self.ts, app_event_kind)
+        let ev = AppEvent::new(self.ts, app_event_kind);
+        if let Some(r) = self.recorder.as_mut() {
+            let (kind, done) = match &ev.event {
+                AppEventKind::FlowComplete(v) => (
+                    0,
+                    v.iter()
+                        .map(|t| crate::record::Done {
+                            token: t.flow.token,
+                            start: t.ts,
+                            dura: t.dura.unwrap_or(0),
+                        })
+                        .collect(),
+                ),
+                _ => (1, vec![]),
+            };
+            r.write(&crate::record::Call::Step { until, ts: ev.ts, kind, done });
+        }
+        ev
     }
 
-    #[inline]
     fn on_event(&mut self, event: Event) -> OnEventResult {
-        log::trace!("simulator: on event {:?}", event);
-        match event {
-            Event::FlowArrive(recs) => {
-                assert!(!recs.is_empty(), "No flow arrives.");
-                // 1. find path for each flow and add to current net state
-                for r in &recs {
-                    let _t = crate::prof::time(crate::prof::K::NsAddFlow);
-                    self.state.add_flow(
-                        r.clone(),
-                        &self.cluster,
-                        self.ts,
-                        self.host_mapping.as_ref(),
-                    );
-                }
-                let min_ts = recs.iter().map(|r| r.ts).min().unwrap_or(self.ts);
-                if min_ts < self.ts / 1000 * 1000 {
-                    let t_rb = crate::prof::time(crate::prof::K::NsRollback);
-                    let affected_flows = self.state.rollback_to(self.ts, min_ts);
-                    drop(t_rb);
-                    self.ts = min_ts;
-                    // Only the tokens: copying each revived Flow (with its host names) cost an
-                    // allocation per flow, hundreds per rollback.
-                    let ret = affected_flows.iter().map(|fs| fs.borrow().flow.token).collect();
-                    return OnEventResult::Rollback(ret);
-                }
-            }
-            Event::AppFinish => {
-                return OnEventResult::SimulationFinished;
-            }
-            Event::AdapterRegisterTimer(after_dura, token, timer_id) => {
-                self.register_once(self.ts + after_dura, token, Some(timer_id));
-            }
-            Event::UserRegisterTimer(after_dura, token) => {
-                // panic!("currently we do not support user app directly register this
-                //         kind of timer, considering save and restore the token
-                //         just like stored_flow_token");
-                self.register_once(self.ts + after_dura, token, None);
-            }
+        let recs = match (&event, self.recorder.is_some()) {
+            (Event::FlowArrive(recs), true) => Some(recs.iter().map(|r| (r.ts, r.flow.clone())).collect()),
+            _ => None,
+        };
+        let res = self.on_event_inner(event);
+        if let (Some(recs), Some(r)) = (recs, self.recorder.as_mut()) {
+            let result = match &res {
+                OnEventResult::Ok => crate::record::ArriveResult::Ok,
+                OnEventResult::SimulationFinished => crate::record::ArriveResult::Finished,
+                OnEventResult::Rollback(t) => crate::record::ArriveResult::Rollback(t.clone()),
+            };
+            r.write(&crate::record::Call::Arrive { recs, result });
         }
-        OnEventResult::Ok
+        res
     }
+
 
     fn run_with_application<T>(&mut self, mut app: Box<dyn Application<Output = T> + 'a>) -> T {
         macro_rules! app_event {
@@ -1417,5 +1422,51 @@ mod ecmp_tests {
         let r = two.resolve_route_ecmp("host_0", "host_2", &NO_HINT, None);
         assert_eq!(r.path, two.resolve_route("host_0", "host_2", &NO_HINT).path);
         assert_eq!(spine_of(&two, &r).as_deref(), Some("spine_0"));
+    }
+}
+
+impl Simulator {
+    #[inline]
+    fn on_event_inner(&mut self, event: Event) -> OnEventResult {
+        log::trace!("simulator: on event {:?}", event);
+        match event {
+            Event::FlowArrive(recs) => {
+                assert!(!recs.is_empty(), "No flow arrives.");
+                // 1. find path for each flow and add to current net state
+                for r in &recs {
+                    let _t = crate::prof::time(crate::prof::K::NsAddFlow);
+                    self.state.add_flow(
+                        r.clone(),
+                        &self.cluster,
+                        self.ts,
+                        self.host_mapping.as_ref(),
+                    );
+                }
+                let min_ts = recs.iter().map(|r| r.ts).min().unwrap_or(self.ts);
+                if min_ts < self.ts / 1000 * 1000 {
+                    let t_rb = crate::prof::time(crate::prof::K::NsRollback);
+                    let affected_flows = self.state.rollback_to(self.ts, min_ts);
+                    drop(t_rb);
+                    self.ts = min_ts;
+                    // Only the tokens: copying each revived Flow (with its host names) cost an
+                    // allocation per flow, hundreds per rollback.
+                    let ret = affected_flows.iter().map(|fs| fs.borrow().flow.token).collect();
+                    return OnEventResult::Rollback(ret);
+                }
+            }
+            Event::AppFinish => {
+                return OnEventResult::SimulationFinished;
+            }
+            Event::AdapterRegisterTimer(after_dura, token, timer_id) => {
+                self.register_once(self.ts + after_dura, token, Some(timer_id));
+            }
+            Event::UserRegisterTimer(after_dura, token) => {
+                // panic!("currently we do not support user app directly register this
+                //         kind of timer, considering save and restore the token
+                //         just like stored_flow_token");
+                self.register_once(self.ts + after_dura, token, None);
+            }
+        }
+        OnEventResult::Ok
     }
 }
