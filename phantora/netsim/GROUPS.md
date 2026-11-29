@@ -96,16 +96,18 @@ run at a time on the same cores):
 | `tt8b`, `w4-128` | 29.1 s, 69.7 s | 29.1 s, 69.5 s | identical |
 | W3, W5, W6, W7 (8 GPUs) | 26 / 34 / 20 / 27 s | same | collectives identical; steps within stock's run-to-run spread |
 
-**Scaling.** The full model (128 layers), grouped, on the same machine:
-- simulation 1,016 s for 3 iterations;
-- **319-328 s of real time per training step**, against 42-46 s at 16 layers: 7.3x for 8x
-  the layers;
-- simulated step 26.28 s, 764 collectives, `ok: true`;
-- network model work about 20 s.
+**Scaling.** The full model (128 layers), same machine, one run at a time:
 
-With one group, cost grew faster than the model (rollbacks cost 128 us each at 16 layers,
-667 us at 128). There is no same-machine single-group baseline for the full model.
-cluster-sim's `perf/README.md` reports 30-60 min per training step on a shared node.
+| | stock server (image `e6013690bf33`) | single group (current server) | groups |
+|---|---|---|---|
+| simulation (3 iterations) | 5,241 s | 3,382 s | **999 s** |
+| real time per training step | 1,613-1,791 s | 1,037-1,162 s | **314-319 s** |
+| simulated step | 26.28 s | 26.28 s | 26.28 s (same microseconds) |
+| collectives, checks | 764, `ok: true` | same | same |
+
+With groups, real time per step grows 7x for 8x the layers (42-46 s at 16 layers); with one
+group it grows 16x, because each rollback revives more flows (128 us per rollback at 16
+layers, 667 us at 128).
 
 Grouped `405b-l16` with the horizon:
 - at most 7,561 groups alive at once, and the largest held 1,024 flows;
