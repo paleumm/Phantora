@@ -71,6 +71,16 @@ had.
 - **End to end.** Compare step times and collectives with the single-group build:
   `cluster-sim/perf/run.sh` benchmarks plus the built-in workloads.
 
+## Acceptance
+
+In floating point the results can differ in the last bits (see Results), so the bar was:
+- runs without rollbacks (`tt8b`, `w4-128`): step times and collectives identical;
+- rollback-heavy runs (`405b-l16`, W1): step times identical or within the single-group
+  build's run-to-run spread, collectives identical;
+- recorded replay: no final completion time in another microsecond (the server's resolution).
+
+All three hold (Results below). `405b-l16` and the full 405B give identical step times too.
+
 ## Results
 
 `405b-l16` single-group recording (403,968 flows, 19.5 M steps) replayed through both models:
