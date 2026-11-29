@@ -6,6 +6,8 @@ The profiler recorded these kernels as 0 ns on b300_v2 in two separate timing ru
 | --- | --- | --- |
 | `{"Add":[["bf16",[1,64,1024,1024]],["bf16",[1,1,1024,1024]]]}` | 160528 | b200_v2 |
 | `{"Generic":{"args":[{"T":["b8",[1,1024]]},{"T":["b8",[1,1024]]}],"name":"aten::__or__"}}` | 1376 | b200_v2 |
+| `{"Add":[["bf16",[32,128,2880]],["bf16",[32,1,2880]]]}` | 29612 | b200_v2 |
+| `{"Generic":{"args":[{"T":["b8",[32,128,2880]]},{"T":["b8",[32,128,2880]]}],"name":"aten::logical_and_"}}` | 7822 | b200_v2 |
 
 # Entries timed with a newer PyTorch
 
