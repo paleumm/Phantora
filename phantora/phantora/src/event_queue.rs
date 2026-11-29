@@ -72,6 +72,11 @@ pub struct EventQueue {
     queue_counter: usize,
 
     timeline: Option<Timeline>,
+
+    /// Earliest current time of any rank the server has heard from (us); set by the simulator.
+    pub hosts_min_us: i64,
+    /// Time of the last event taken from the queue (us).
+    last_pop_us: i64,
 }
 
 pub enum QueueStep {
@@ -108,6 +113,8 @@ impl EventQueue {
             event_queue: PriorityQueue::new(),
             queue_counter: 0,
             timeline,
+            hosts_min_us: i64::MAX,
+            last_pop_us: i64::MAX,
         }
     }
 
@@ -115,6 +122,7 @@ impl EventQueue {
         if let Some(timeline) = self.timeline.as_mut() {
             timeline.flush().unwrap();
         }
+        self.netsim.flush_record();
     }
 
     fn record_timeline_action(&mut self, id: EventId, action: Action) {
@@ -172,6 +180,15 @@ impl EventQueue {
 
                 self.record_timeline_action(id, Action::Communication(flow.clone(), meta.clone()));
 
+                // No flow can start before the earliest of: any rank's current time, the next
+                // queued event, the event being handled. Measured on 405b-l16 and W1 on 16x8:
+                // no flow started before it. The network model drops completed flows that ended
+                // before it (they can never be revived).
+                let heap_min = self.event_queue.peek().map(|(_, Reverse((t, _)))| *t).unwrap_or(i64::MAX);
+                let horizon = self.hosts_min_us.min(heap_min).min(self.last_pop_us);
+                if horizon != i64::MAX {
+                    self.netsim.set_horizon(horizon.max(0) as u64 * 1000);
+                }
                 let t_arr = crate::prof::time(crate::prof::K::NetsimArrive);
                 let on_event_result = self.netsim.on_event(netsim::Event::FlowArrive(vec![rec]));
                 drop(t_arr);
@@ -246,7 +263,10 @@ impl EventQueue {
     fn pop_event(&mut self) -> Option<(Event, i64)> {
         match self.event_queue.pop() {
             None => None,
-            Some((event, Reverse((time, _)))) => Some((event, time)),
+            Some((event, Reverse((time, _)))) => {
+                self.last_pop_us = time;
+                Some((event, time))
+            }
         }
     }
 

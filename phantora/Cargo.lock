@@ -692,6 +692,7 @@ dependencies = [
 name = "netsim"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "clap",
  "env_logger",
  "fnv",

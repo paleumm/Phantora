@@ -24,6 +24,7 @@ pub mod app;
 pub mod bandwidth;
 pub mod cluster;
 pub mod prof;
+pub mod record;
 pub mod simulator;
 pub use simulator::{Event, Events};
 pub mod architecture;

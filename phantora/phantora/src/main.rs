@@ -197,6 +197,7 @@ fn main_loop() {
         }
 
         drop(t_parse);
+        simulator.refresh_hosts_min();
         match message {
             Message::Cuda(msg) => {
                 let _t = phantora::prof::time(phantora::prof::K::Cuda);
