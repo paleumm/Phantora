@@ -51,3 +51,48 @@ impl Timeline {
         self.writer.flush()
     }
 }
+
+/// `--lite-file`: what step times and network traffic need, as text, instead of the full timeline.
+/// Lines (one event per line, in the order the server decides them):
+///   M,<id>,<hostname>,<pid>,<device>,<tag>     a step marker (phantora_utils.mark_step)
+///   F,<id>,<bytes>,<src host>,<dst host>       a flow between two different hosts
+///   S,<id>,<start us>,<end us>                 a span of one of those events; after a rollback the
+///                                              same id is written again, and the LAST span counts
+/// Flows inside a host (loopback) and compute kernels are not written.
+pub(crate) struct LiteLog {
+    writer: io::BufWriter<fs::File>,
+    ids: std::collections::HashSet<EventId>,
+}
+
+impl LiteLog {
+    pub(crate) fn new<P: AsRef<path::Path>>(path: P) -> io::Result<Self> {
+        Ok(Self { writer: io::BufWriter::new(fs::File::create(path)?), ids: Default::default() })
+    }
+
+    pub(crate) fn action(&mut self, id: EventId, action: &Action) -> io::Result<()> {
+        use crate::simulator::ComputeMeta;
+        use cuda_call::CudaCall;
+        match action {
+            Action::Computation(node, _, ComputeMeta::Cuda(CudaCall::PhantoraMarker(stream, tag))) => {
+                self.ids.insert(id);
+                writeln!(self.writer, "M,{},{},{},{},{}", id, node.0.hostname, node.0.pid, stream.device, tag)
+            }
+            Action::Communication(flow, _) if flow.src != flow.dst => {
+                self.ids.insert(id);
+                writeln!(self.writer, "F,{},{},{},{}", id, flow.bytes, flow.src, flow.dst)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn span(&mut self, id: EventId, start: i64, end: i64) -> io::Result<()> {
+        if self.ids.contains(&id) {
+            writeln!(self.writer, "S,{},{},{}", id, start, end)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}

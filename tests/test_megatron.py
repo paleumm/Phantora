@@ -288,13 +288,20 @@ def main(
     torch.distributed.init_process_group(
         world_size=world_size, rank=rank, device_id=device
     )
-    parallel_state.initialize_model_parallel(
-        tensor_model_parallel_size=tensor_parallel_size,
+    mp_kw = dict(
         pipeline_model_parallel_size=pipeline_model_parallel_size,
         virtual_pipeline_model_parallel_size=virtual_pipeline_model_parallel_size,
         expert_model_parallel_size=expert_model_parallel_size,
         create_gloo_process_groups=False,
     )
+    if os.environ.get("PHANTORA_VIRTUAL_TP"):
+        # One process per TP group, the other TP ranks are virtual (tests/phantora_vtp.py; dense models only)
+        if num_moe_experts is not None:
+            raise SystemExit("PHANTORA_VIRTUAL_TP: MoE models are not supported")
+        import phantora_vtp
+        phantora_vtp.initialize_model_parallel(parallel_state, tensor_parallel_size, **mp_kw)
+    else:
+        parallel_state.initialize_model_parallel(tensor_model_parallel_size=tensor_parallel_size, **mp_kw)
 
     if num_moe_experts is not None:
         # Make MoE survive payload-free simulation: TE-absence shim + load-balanced
