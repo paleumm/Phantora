@@ -55,7 +55,8 @@ impl Timeline {
 /// `--lite-file`: what step times and network traffic need, as text, instead of the full timeline.
 /// Lines (one event per line, in the order the server decides them):
 ///   M,<id>,<hostname>,<pid>,<device>,<tag>     a step marker (phantora_utils.mark_step)
-///   F,<id>,<bytes>,<src host>,<dst host>       a flow between two different hosts
+///   F,<id>,<bytes>,<src host>,<dst host>[,<src>,<dst>]...   a flow between two different hosts,
+///                                              then its copies (netsim::Flow::mirrors), same bytes each
 ///   S,<id>,<start us>,<end us>                 a span of one of those events; after a rollback the
 ///                                              same id is written again, and the LAST span counts
 /// Flows inside a host (loopback) and compute kernels are not written.
@@ -78,8 +79,14 @@ impl LiteLog {
                 writeln!(self.writer, "M,{},{},{},{},{}", id, node.0.hostname, node.0.pid, stream.device, tag)
             }
             Action::Communication(flow, _) if flow.src != flow.dst => {
-                self.ids.insert(id);
-                writeln!(self.writer, "F,{},{},{},{}", id, flow.bytes, flow.src, flow.dst)
+                if !self.ids.insert(id) {
+                    return Ok(());
+                }
+                write!(self.writer, "F,{},{},{},{}", id, flow.bytes, flow.src, flow.dst)?;
+                for (s, d) in &flow.mirrors {
+                    write!(self.writer, ",{},{}", s, d)?; // copies of the flow (virtual data parallel)
+                }
+                writeln!(self.writer)
             }
             _ => Ok(()),
         }

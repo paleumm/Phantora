@@ -413,19 +413,50 @@ pub struct Simulator {
     simulated_op_names: HashSet<String>,
 }
 
+fn host_index(name: &str) -> Option<i64> {
+    name.strip_prefix("host-")?.parse().ok()
+}
+
+/// Virtual data parallel (tests/phantora_vtp.py): PHANTORA_VDP_COPIES = n data-parallel copies of
+/// which only copy 0 runs processes; copy k of host-j is host-(j + k x PHANTORA_VDP_COPY_STRIDE,
+/// default 1: Megatron's rank order puts data parallel right after tensor parallel).
+static VDP_COPIES: std::sync::LazyLock<(i64, i64)> = std::sync::LazyLock::new(|| {
+    let get = |k: &str, d: i64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let n = get("PHANTORA_VDP_COPIES", 1);
+    let s = get("PHANTORA_VDP_COPY_STRIDE", 1);
+    if n > 1 {
+        log::info!("virtual data parallel: {n} copies, copy stride {s}: flows between hosts are repeated per copy");
+    }
+    (n, s)
+});
+
+/// Virtual data parallel: put the same flow in copies 1 .. n-1 into `flow.mirrors` (one flow in
+/// the network model, netsim::Flow::mirrors); nothing for a flow inside a host.
+fn add_copies(flow: &mut netsim::Flow) {
+    let (n, s) = *VDP_COPIES;
+    if n <= 1 || flow.src == flow.dst {
+        return;
+    }
+    let (Some(a), Some(b)) = (host_index(&flow.src), host_index(&flow.dst)) else {
+        return;
+    };
+    flow.mirrors.extend((1..n).map(|k| (format!("host-{}", a + k * s), format!("host-{}", b + k * s))));
+}
+
 /// Latency of one collective in microseconds: base + steps x hop, with NCCL ring step
 /// counts (all-reduce 2(n-1); all-gather, reduce-scatter, broadcast n-1). Both terms
 /// come from --nccl-base-latency-us / --nccl-hop-latency-us and default to 0 (off).
 fn nccl_latency_us(call: &CudaCall, n: usize) -> i64 {
+    ring_latency_us(matches!(call, CudaCall::NcclAllReduce { .. }), n)
+}
+
+fn ring_latency_us(allreduce: bool, n: usize) -> i64 {
     let a = args::get_args();
     if a.nccl_base_latency_us <= 0.0 && a.nccl_hop_latency_us <= 0.0 {
         return 0;
     }
     let n = n.max(1) as f64;
-    let steps = match call {
-        CudaCall::NcclAllReduce { .. } => 2.0 * (n - 1.0),
-        _ => n - 1.0,
-    };
+    let steps = if allreduce { 2.0 * (n - 1.0) } else { n - 1.0 };
     let us = a.nccl_base_latency_us + steps * a.nccl_hop_latency_us;
     if us <= 0.0 { 0 } else { (us.round() as i64).max(1) }
 }
@@ -912,6 +943,7 @@ impl Simulator {
             CudaCall::CudaAddLatency(stream, latency) => {
                 self.cuda_add_latency(host, curr_time, stream, latency, call);
             }
+            CudaCall::VirtualRing { .. } => self.virtual_ring(host, curr_time, call),
 
             CudaCall::UntimedKernel { lib_path, name } => {
                 let lib = untimed_kernel_lib(&lib_path);
@@ -1195,6 +1227,81 @@ impl Simulator {
             ),
             None => send_query_response_to(&mut self.host_times, host, None, curr_time),
         }
+    }
+
+    /// CudaCall::VirtualRing: the whole ring starts when this stream reaches the call (the other
+    /// members are copies of this host); the stream continues when every flow has ended.
+    fn virtual_ring(&mut self, host: ResponseId, curr_time: i64, call: CudaCall) {
+        let CudaCall::VirtualRing { stream, kind, bytes, n, stride, mult } = call.clone() else {
+            unreachable!()
+        };
+        let me = host.host.clone();
+        let j = host_index(&me.hostname)
+            .unwrap_or_else(|| panic!("virtual ring: hostname {} is not host-<k>", me.hostname));
+        let ranks: Vec<(HostId, i32)> = (0..n as i64)
+            .map(|k| (HostId { hostname: format!("host-{}", j + k * stride as i64), pid: 0 }, k as i32))
+            .collect();
+        let mut trace = Trace::new();
+        for _ in 0..mult {
+            trace.extend(match kind {
+                0 => self.nccl_ops.allreduce(&ranks, bytes, NcclDatatype::U8),
+                1 => self.nccl_ops.allgather(&ranks, bytes, NcclDatatype::U8),
+                2 => self.nccl_ops.reduce_scatter(&ranks, bytes, NcclDatatype::U8),
+                _ => self.nccl_ops.bcast(0, &ranks, bytes, NcclDatatype::U8),
+            });
+        }
+        let start = Self::add_event(
+            &mut self.torch_estimator,
+            &mut self.stream_info,
+            &mut self.queue,
+            (me.clone(), stream.clone()),
+            vec![],
+            None,
+            curr_time,
+        );
+        let lat = ring_latency_us(kind == 0, n as usize);
+        let flows_start = if lat > 0 {
+            self.queue.add_action_or_point(
+                vec![Some(start)],
+                Some(Action::Computation(
+                    NodeId(me.clone()),
+                    lat,
+                    ComputeMeta::Cuda(CudaCall::CudaAddLatency(stream.clone(), lat)),
+                )),
+                curr_time,
+            )
+        } else {
+            start
+        };
+        let end = self.queue.add_action_or_point(vec![Some(flows_start)], None, curr_time);
+        // The hops of the ring (and its `mult` side-by-side copies) are copies of one another: one
+        // flow with the others as mirrors (netsim::Flow::mirrors). PHANTORA_VDP_BUNDLE=0: separate flows.
+        let bundle = std::env::var("PHANTORA_VDP_BUNDLE").map_or(true, |v| v != "0");
+        let trace: Trace = if bundle && trace.len() > 1 && trace.iter().all(|(f, _)| f.src != f.dst) {
+            let mut it = trace.into_iter();
+            let (mut first, r) = it.next().unwrap();
+            first.mirrors.extend(it.map(|(f, _)| (f.src, f.dst)));
+            vec![(first, r)]
+        } else {
+            trace
+        };
+        for (flow, _) in trace {
+            let ev = self.queue.add_action_or_point(
+                vec![Some(flows_start)],
+                Some(Action::Communication(flow, call.clone())),
+                curr_time,
+            );
+            self.queue.add_dependency(end, Some(ev));
+        }
+        Self::add_event(
+            &mut self.torch_estimator,
+            &mut self.stream_info,
+            &mut self.queue,
+            (me, stream),
+            vec![Some(end)],
+            None,
+            curr_time,
+        );
     }
 
     fn cuda_add_latency(
@@ -1817,21 +1924,21 @@ impl Simulator {
         let flow = netsim::Flow::new(send_bytes, &send.host.hostname, &recv.host.hostname, None);
 
         let curr_time = send.curr_time.max(recv.curr_time);
+        let meta = CudaCall::NcclSend {
+            count: send_bytes,
+            dtype: NcclDatatype::U8,
+            peer: key.2,
+            comm: NcclComm {
+                rank: key.1,
+                id: key.0 .0,
+            },
+            stream: send.stream.clone(),
+        };
+        let mut flow = flow;
+        add_copies(&mut flow);
         let flow_event = queue.add_action_or_point(
             vec![Some(send.flow_start), Some(recv.flow_start)],
-            Some(Action::Communication(
-                flow,
-                CudaCall::NcclSend {
-                    count: send_bytes,
-                    dtype: NcclDatatype::U8,
-                    peer: key.2,
-                    comm: NcclComm {
-                        rank: key.1,
-                        id: key.0 .0,
-                    },
-                    stream: send.stream.clone(),
-                },
-            )),
+            Some(Action::Communication(flow, meta)),
             curr_time,
         );
         queue.add_dependency(send.flow_end, Some(flow_event));
@@ -1978,6 +2085,10 @@ impl Simulator {
                                 let comm_events: Vec<_> = waiting
                                     .trace
                                     .into_iter()
+                                    .map(|(mut flow, r)| {
+                                        add_copies(&mut flow);
+                                        (flow, r)
+                                    })
                                     .map(|(flow, src_rank)| {
                                         // Label each flow with its own sender's rank. `call` is
                                         // the last-arriving rank's call, so its comm.rank would

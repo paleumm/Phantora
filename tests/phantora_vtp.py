@@ -116,35 +116,105 @@ class VirtualTPGroup(dist.ProcessGroup):
         # ProcessGroup.group_name comes from a backend, and this group has none
         return self._vtp_name
 
+    def _do(self, kind, nbytes):
+        return _charge(kind, nbytes)
+
     def allreduce(self, tensors, opts=None):
-        return _charge("allreduce", sum(_nbytes(t) for t in tensors))
+        return self._do("allreduce", sum(_nbytes(t) for t in tensors))
 
     def allreduce_coalesced(self, tensors, opts=None):
-        return _charge("allreduce", sum(_nbytes(t) for t in tensors))
+        return self._do("allreduce", sum(_nbytes(t) for t in tensors))
 
     def _allgather_base(self, output, input, opts=None):
-        return _charge("allgather", _nbytes(input))
+        return self._do("allgather", _nbytes(input))
 
     def allgather(self, output_lists, inputs, opts=None):
-        return _charge("allgather", sum(_nbytes(t) for t in inputs))
+        return self._do("allgather", sum(_nbytes(t) for t in inputs))
 
     def allgather_into_tensor_coalesced(self, outputs, inputs, opts=None):
-        return _charge("allgather", sum(_nbytes(t) for t in inputs))
+        return self._do("allgather", sum(_nbytes(t) for t in inputs))
 
     def _reduce_scatter_base(self, output, input, opts=None):
-        return _charge("reduce_scatter", _nbytes(output))
+        return self._do("reduce_scatter", _nbytes(output))
 
     def reduce_scatter(self, outputs, input_lists, opts=None):
-        return _charge("reduce_scatter", sum(_nbytes(t) for t in outputs))
+        return self._do("reduce_scatter", sum(_nbytes(t) for t in outputs))
 
     def reduce_scatter_tensor_coalesced(self, outputs, inputs, opts=None):
-        return _charge("reduce_scatter", sum(_nbytes(t) for t in outputs))
+        return self._do("reduce_scatter", sum(_nbytes(t) for t in outputs))
 
     def broadcast(self, tensors, opts=None):
-        return _charge("bcast", sum(_nbytes(t) for t in tensors))
+        return self._do("bcast", sum(_nbytes(t) for t in tensors))
 
     def barrier(self, opts=None):
         return _charge("barrier", 0)
+
+
+# ---------------------------------------------------------------- virtual data parallel
+# With PHANTORA_VIRTUAL_DP=n (on top of virtual TP, Megatron), only data-parallel copy 0 runs: one process
+# per pipeline stage. Its data-parallel group is a stand-in of size n in which it is rank 0. Each collective
+# on it is one call to the simulator (CudaCall::VirtualRing) that builds the whole ring over the hosts of the
+# n copies, host-(j + k x stride), V rings side by side (the TP indices), so the network carries exactly the
+# flows of the real run. The simulator repeats copy 0's other flows between hosts (pipeline sends, embedding
+# group) for copies 1..n-1 (PHANTORA_VDP_COPIES, set by run_phantora.py), so shared links see every copy.
+# Valid when the copies are interchangeable (same work, same timing): data parallel with identical shards.
+
+VDP = int(os.environ.get("PHANTORA_VIRTUAL_DP", "0") or 0)
+VDP_STRIDE = int(os.environ.get("PHANTORA_VDP_COPY_STRIDE", "1") or 1)
+_RING_KIND = {"allreduce": 0, "allgather": 1, "reduce_scatter": 2, "bcast": 3}
+
+
+def _ring(kind, nbytes):
+    global _lib
+    if _lib is None:
+        _lib = ctypes.CDLL("libcuda.so.1")
+    cur = torch.cuda.current_stream()
+    dev = torch.cuda.current_device()
+    side = _side.get(("vdp", dev))
+    if side is None:
+        side = _side[("vdp", dev)] = torch.cuda.Stream(device=dev)
+    start = torch.cuda.Event()
+    start.record(cur)
+    side.wait_event(start)
+    d, s = _stream_ids(side)
+    _lib.phantora_virtual_ring(ctypes.c_int(d), ctypes.c_int(s), ctypes.c_int(_RING_KIND[kind]),
+                               ctypes.c_uint64(nbytes), ctypes.c_int(VDP), ctypes.c_int(VDP_STRIDE),
+                               ctypes.c_int(max(V, 1)))
+    end = torch.cuda.Event()
+    end.record(side)
+    w = _Work(end)
+    if _CM_STACK:  # inside Megatron's coalescing block: waited with the block
+        _CM_STACK[-1].append(w)
+    return w
+
+
+class VirtualDPGroup(VirtualTPGroup):
+    """A data-parallel group of size VDP in which this process (copy 0) is rank 0."""
+
+    def __init__(self):
+        dist.ProcessGroup.__init__(self, 0, VDP)
+        self._vtp_name = "phantora_vdp"
+
+    def _do(self, kind, nbytes):
+        return _ring(kind, nbytes)
+
+
+def _install_virtual_dp(ps):
+    if ps.get_data_parallel_world_size() != 1 or ps.get_context_parallel_world_size() != 1:
+        raise SystemExit("phantora_vtp: PHANTORA_VIRTUAL_DP needs one process per data-parallel group "
+                         "(launch world = pipeline stages) and no context parallelism")
+    from torch.distributed import distributed_c10d as c10d
+    g = VirtualDPGroup()
+    me = dist.get_rank()
+    c10d._world.pg_group_ranks[g] = {me: 0, **{-(10**9 + me * VDP + i): i for i in range(1, VDP)}}
+    c10d._world.pg_map[g] = ("nccl", None)
+    c10d._world.pg_names[g] = g._vtp_name = f"phantora_vdp_{me}"
+    ranks = [me] + [-(10**9 + me * VDP + i) for i in range(1, VDP)]
+    for name in ("_DATA_PARALLEL_GROUP", "_DATA_PARALLEL_GROUP_WITH_CP", "_INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP"):
+        setattr(ps, name, g)
+    ps._DATA_PARALLEL_GLOBAL_RANKS = ranks
+    ps._DATA_PARALLEL_GLOBAL_RANKS_WITH_CP = ranks
+    return g
 
 
 def _register(group):
@@ -356,9 +426,12 @@ def _replicate_per_tp_index_collectives(ps):
         copies = []
         _CM_STACK.append(copies)
         try:
-            with orig_cm(group, device, async_ops) as cm:
-                holder = _Multi(cm, copies)
-                yield holder
+            if isinstance(group, VirtualTPGroup):  # no communicator: the works are collected in `copies`
+                yield _Multi(None, copies)
+            else:
+                with orig_cm(group, device, async_ops) as cm:
+                    holder = _Multi(cm, copies)
+                    yield holder
         finally:
             _CM_STACK.pop()
         if not async_ops:
@@ -389,6 +462,10 @@ def initialize_model_parallel(parallel_state, tensor_model_parallel_size, **kw):
         ps._TENSOR_AND_CONTEXT_PARALLEL_GROUP = g
     _replicate_p2p()
     n_cloned = _replicate_per_tp_index_collectives(ps)
+    if VDP > 1:
+        _install_virtual_dp(ps)
+        print(f"[phantora_vtp] rank {me}: virtual DP={VDP} (data-parallel copy 0 only, copy stride {VDP_STRIDE})",
+              flush=True)
     print(f"[phantora_vtp] rank {me}: virtual TP={V} (1 process per TP group), {n_cloned} group(s) cloned x{V}, "
           f"loopback {LOOPBACK_GBPS} Gbit/s, latency {BASE_US}+{HOP_US}/hop us", flush=True)
 

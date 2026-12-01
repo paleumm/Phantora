@@ -1045,6 +1045,20 @@ impl NetState {
             )
         };
 
+        // Mirrored copies (Flow::mirrors): their links join the route, repeated per copy crossing them.
+        let mut route = route;
+        if !r.flow.mirrors.is_empty() {
+            let map = |h: &String| match host_mapping {
+                Some(m) => m.get(h).unwrap_or_else(|| panic!("Hostname {} not found in {:?}", h, m)).clone(),
+                None => h.clone(),
+            };
+            let hint = RouteHint::VirtAddr(None, None);
+            for (ms, md) in r.flow.mirrors.clone() {
+                let (ms, md) = (map(&ms), map(&md));
+                let h = self.ecmp.next_path_hash(&ms, &md, r.flow.bytes);
+                route.path.extend(cluster.resolve_route_ecmp(&ms, &md, &hint, Some(h)).path);
+            }
+        }
         self.resolve_route_time += start.elapsed();
         // Off by default; PHANTORA_LOG=info,netsim::ecmp=debug lists each flow's top switch.
         if log::log_enabled!(target: "netsim::ecmp", log::Level::Debug) {

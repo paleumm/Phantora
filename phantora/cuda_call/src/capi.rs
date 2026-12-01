@@ -456,6 +456,27 @@ pub extern "C" fn cuda_add_latency(device: i32, stream: i32, latency: i64) {
     ));
 }
 
+/// Virtual data parallel: see CudaCall::VirtualRing.
+#[no_mangle]
+pub extern "C" fn phantora_virtual_ring(
+    device: i32,
+    stream: i32,
+    kind: i32,
+    bytes: u64,
+    n: i32,
+    stride: i32,
+    mult: i32,
+) {
+    send_cuda_call(CudaCall::VirtualRing {
+        stream: CudaStream { device, id: stream },
+        kind: kind as u8,
+        bytes: bytes as usize,
+        n: n.max(1) as u32,
+        stride,
+        mult: mult.max(1) as u32,
+    });
+}
+
 #[no_mangle]
 pub extern "C" fn cuda_stream_query(device: i32, stream: i32) -> i32 {
     // See cuda_event_query: non-blocking poll, truthful status, poll cost charged
