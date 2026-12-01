@@ -116,6 +116,29 @@ def install_phantora_deepspeed_patches() -> None:
 
     get_phantora_metadata_process_group()
 
+    # AutoTP (deepspeed.tp_model_init) syncs the RNG state over the TP group by round-tripping it through
+    # GPU memory (get_rng_state().to(device), broadcast, set_rng_state(.cpu())). Under Phantora those values
+    # are arbitrary, so set_rng_state can reject them ("offset must be a multiple of 4"), as with DTensor's
+    # tracker above. Keep each rank's own (valid) state; the broadcast is still simulated.
+    try:
+        from deepspeed.runtime.tensor_parallel import tp_manager as _tp_manager
+        from deepspeed.accelerator import get_accelerator as _get_acc
+
+        _orig_tp_init = _tp_manager.TpTrainingManager.__init__
+
+        def _tp_init_keep_rng(self, *args, **kwargs):
+            acc = _get_acc()
+            real_set = acc.set_rng_state
+            acc.set_rng_state = lambda *a, **k: None
+            try:
+                _orig_tp_init(self, *args, **kwargs)
+            finally:
+                acc.set_rng_state = real_set
+
+        _tp_manager.TpTrainingManager.__init__ = _tp_init_keep_rng
+    except (ImportError, AttributeError):
+        pass
+
     def _positive_norm(norm):
         # Under payload-free simulation the gradient norm is garbage: it comes
         # from a GPU tensor whose value is arbitrary and unstable across reads

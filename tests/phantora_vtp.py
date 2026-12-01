@@ -34,6 +34,7 @@ BASE_US, HOP_US = (0.0, 0.0) if _lat == "off" else tuple(float(x) for x in _lat.
 
 _lib = None
 _side = {}
+_DEBUG = bool(os.environ.get("PHANTORA_VTP_DEBUG"))
 
 
 def enabled():
@@ -241,6 +242,12 @@ def _wrap(fn):
         b = sig.bind(*args, **kwargs)
         group = b.arguments.get("group")
         gid = id(group if group is not None else dist.distributed_c10d._get_default_group())
+        if _DEBUG:
+            g = group if group is not None else dist.distributed_c10d._get_default_group()
+            kind = "tp-inclusive" if gid in _TP_INCLUSIVE else ("cloned" if gid in _CLONES else "as is")
+            print(f"[phantora_vtp] rank {dist.get_rank()} {fn.__name__} group {type(g).__name__} "
+                  f"ranks {dist.get_process_group_ranks(g) if not isinstance(g, VirtualTPGroup) else 'virtual'}: {kind}",
+                  flush=True)
         if gid in _TP_INCLUSIVE:
             n = group.size() if group is not None else dist.get_world_size()
             return _issue_delayed(fn, args, kwargs, _extra_latency_us(fn.__name__, n),
@@ -264,6 +271,7 @@ def _wrap(fn):
             w.wait()
         return res
     f.__wrapped__ = fn
+    f._phantora_vtp = True  # (torch's own collectives carry __wrapped__ too: functools.wraps)
     return f
 
 
@@ -482,3 +490,77 @@ def install_torchtitan():
 
     pdm.ParallelDims.__post_init__ = post_init
     _install_wrappers()
+
+
+# ---------------------------------------------------------------- DeepSpeed (AutoTP + pipeline engine)
+# The pipeline topology is built without the TP axis (the real processes are pipe x data); AutoTP gets
+# the virtual group as its TP group. Data-parallel and pipeline groups of the grid exist once per TP index
+# in the real run: V-1 clones each, created by every rank in the same order. The grid's slice/model groups
+# and the world contain TP: extra ring latency. Pipeline sends and receives (deepspeed.runtime.pipe.p2p)
+# are issued V times, asynchronously, and waited for together: the V TP ranks of a stage send at once.
+
+
+def install_deepspeed(tensor_parallel_size):
+    """Call after deepspeed.init_distributed() and before tp_model_init / PipelineModule."""
+    if tensor_parallel_size != V:
+        raise SystemExit(f"PHANTORA_VIRTUAL_TP={V} needs --tensor_parallel_size {V} (got {tensor_parallel_size})")
+    from deepspeed.utils import groups
+    from deepspeed.runtime.pipe import p2p, topology
+
+    vg = _virtual_group()
+    groups._TENSOR_MODEL_PARALLEL_GROUP = vg  # _init_tp_mesh_device returns early once this is set
+    groups._MODEL_PARALLEL_GROUP = vg
+    groups.get_tensor_model_parallel_src_rank = lambda: dist.get_rank()  # this process is TP rank 0
+
+    orig_grid_init = topology.PipelineParallelGrid.__init__
+
+    def grid_init(self, *a, **k):
+        orig_grid_init(self, *a, **k)
+        topo = self._topo
+        lists = [tuple(g) for axis in ("data", "pipe") for g in topo.get_axis_comm_lists(axis) if len(g) > 1]
+        created = {t: [dist.new_group(ranks=list(t)) for _ in range(V - 1)] for t in lists}
+        for g in (getattr(self, "dp_proc_group", None), getattr(self, "pp_proc_group", None)):
+            if isinstance(g, dist.ProcessGroup) and g.size() > 1:
+                key = tuple(dist.get_process_group_ranks(g))
+                if key in created:
+                    _CLONES[id(g)] = created[key]
+        for g in (getattr(self, "slice_proc_group", None), getattr(self, "ds_model_proc_group", None)):
+            if isinstance(g, dist.ProcessGroup) and g.size() > 1 and id(g) not in _CLONES:
+                _TP_INCLUSIVE.add(id(g))
+
+    topology.PipelineParallelGrid.__init__ = grid_init
+
+    orig_send, orig_recv = p2p.send, p2p.recv
+
+    def batched(op, tensor, peer_rank):
+        # the V copies in one NCCL group, so they run at the same time like the V TP ranks
+        works = dist.batch_isend_irecv([dist.P2POp(op, tensor, peer_rank) for _ in range(V)])
+        for w in works:
+            w.wait()
+
+    def send(tensor, dest_stage, async_op=False):
+        if not p2p.can_send_recv():
+            for _ in range(V):
+                orig_send(tensor, dest_stage, async_op)
+            return
+        batched(dist.isend, tensor, p2p._grid.stage_to_global(stage_id=dest_stage))
+
+    def recv(tensor, src_stage, async_op=False):
+        if not p2p.can_send_recv():
+            for _ in range(V):
+                orig_recv(tensor, src_stage, async_op)
+            return
+        batched(dist.irecv, tensor, p2p._grid.stage_to_global(stage_id=src_stage))
+
+    p2p.send, p2p.recv = send, recv
+    _install_wrappers()
+    # DeepSpeed's torch backend bound torch.distributed.all_gather_into_tensor / reduce_scatter_tensor at
+    # init_distributed(), before the wrappers existed (used by the bf16 optimizer's parameter all-gather)
+    from deepspeed.comm import comm as ds_comm
+    for attr in ("all_gather_function", "reduce_scatter_function"):
+        fn = getattr(ds_comm.cdb, attr, None)
+        if fn is not None and not getattr(fn, "_phantora_vtp", False):
+            setattr(ds_comm.cdb, attr, _wrap(fn))
+    _TP_INCLUSIVE.add(id(dist.distributed_c10d._get_default_group()))
+    print(f"[phantora_vtp] rank {dist.get_rank()}: DeepSpeed virtual TP={V} (1 process per TP group), "
+          f"loopback {LOOPBACK_GBPS} Gbit/s, latency {BASE_US}+{HOP_US}/hop us", flush=True)
