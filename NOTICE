@@ -71,6 +71,11 @@ Simulator (phantora/)
   - Recorded replay: built with PHANTORA_NETSIM_RECORD=<path>, the network model
     records every call from the server and its result; netsim_replay feeds a
     recording to a fresh model and compares every result and completion time.
+  - Several simulated hosts in one container: PHANTORA_HOSTNAME=host-<k> names the simulated
+    host of a rank process; the stub reports it to the simulator, and its gethostname()
+    (stub/host.c, preloaded with the stub) returns it, so PyTorch's function tracer and
+    Python agree. Without the variable, the machine's host name as before. Used by
+    cluster-sim's worker mode (one long-lived container per slot).
   - Lite output (--lite-file <path>): instead of the full timeline, the server writes
     step markers and flows between hosts with their spans as text (timeline::LiteLog;
     a rollback rewrites a span, the last one counts). Enough for step times and network
@@ -78,6 +83,15 @@ Simulator (phantora/)
     given. 405B-shape 16-layer run: identical step times and bytes, 12 MB instead of
     a 3 GB trace.
 
+  - Virtual data parallel (CudaCall::VirtualRing, C API phantora_virtual_ring): one call builds a
+    whole ring collective over hosts host-(j + k x stride), k = 0..n-1, sent by the only real member;
+    PHANTORA_VDP_COPIES / PHANTORA_VDP_COPY_STRIDE make the server repeat each flow between hosts for
+    the other data-parallel copies. Used by tests/phantora_vtp.py (PHANTORA_VIRTUAL_DP).
+  - Flow bundles (netsim::Flow::mirrors): identical copies of a flow between other hosts are one flow
+    in the network model with one rate; each copy's route joins the flow's links, so a link crossed by
+    m copies carries m x the rate (weighted max-min fairness through the existing per-link sums). The
+    copies of a flow and the hops of a virtual ring are bundled (PHANTORA_VDP_BUNDLE=0: separate flows).
+    The lite log lists every copy of a flow. Tests: netsim/tests/bundle.rs.
 Tests and tools (tests/)
   - phantora_utils.py: mark_step(); optional skewed MoE routing for Megatron
     (PHANTORA_MOE_ROUTING=zipf:<s>).
@@ -101,7 +115,22 @@ Tests and tools (tests/)
     ring of V GPUs; point-to-point and data-parallel/embedding collectives are issued
     V times (on V groups with the same members); collectives on groups that contain
     TP get the ring latency of their V x larger real group. test_megatron.py uses it
-    when PHANTORA_VIRTUAL_TP is set (MoE refused).
+    when PHANTORA_VIRTUAL_TP is set (MoE refused). TorchTitan (install_torchtitan(), used by
+    test_torchtitan.py): the device mesh keeps its full shape with placeholder ranks at
+    tp > 0; groups of all-real slices get V-1 clones, this process's tp slice is the
+    virtual group (registered by name for DTensor's functional collectives).
+    DeepSpeed (install_deepspeed(), used by test_deepspeed.py's AutoTP + pipeline path): the
+    pipeline topology is built without the TP axis; the grid's data and pipeline groups get
+    V-1 clones; pipeline sends are issued V times in one NCCL group; DeepSpeed's own bound
+    all-gather / reduce-scatter are wrapped too.
+  - phantora_vtp.py: virtual data parallel for Megatron (PHANTORA_VIRTUAL_DP=n, with virtual TP): only
+    data-parallel copy 0 runs; its data-parallel groups are a stand-in of size n (VirtualDPGroup) whose
+    collectives are VirtualRing calls; Megatron's coalescing manager is bypassed for virtual groups.
+  - phantora_utils.py: DeepSpeed AutoTP's RNG-state sync (a round trip through GPU memory)
+    keeps each rank's own state; the arbitrary values could fail set_rng_state.
+  - phantora_utils.py: at exit, a process that called mark_step() synchronizes first, so
+    the marker closing the last step is simulated before it leaves (once every rank has
+    exited nothing drives the simulator, and those markers were lost or late).
   - perfdb/bench.py: Generic op timing (schema-aligned arguments, crash-isolated
     worker, complex dtypes).
     Accuracy fixes (measured against real A100 runs): optional distinct operand

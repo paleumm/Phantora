@@ -8,7 +8,7 @@ TARGETS = build/phantora build/libcuda.so.1 build/visualizer
 
 STATIC_LIBS = phantora/target/lib/libphantora.a
 
-STUB_SRC = cudart cudart_noimpl cuda cublas cublas_noimpl nccl cudnn nvml
+STUB_SRC = cudart cudart_noimpl cuda cublas cublas_noimpl nccl cudnn nvml host
 
 dist: all
 	@mkdir -p dist
