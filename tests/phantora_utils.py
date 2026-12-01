@@ -116,6 +116,29 @@ def install_phantora_deepspeed_patches() -> None:
 
     get_phantora_metadata_process_group()
 
+    # AutoTP (deepspeed.tp_model_init) syncs the RNG state over the TP group by round-tripping it through
+    # GPU memory (get_rng_state().to(device), broadcast, set_rng_state(.cpu())). Under Phantora those values
+    # are arbitrary, so set_rng_state can reject them ("offset must be a multiple of 4"), as with DTensor's
+    # tracker above. Keep each rank's own (valid) state; the broadcast is still simulated.
+    try:
+        from deepspeed.runtime.tensor_parallel import tp_manager as _tp_manager
+        from deepspeed.accelerator import get_accelerator as _get_acc
+
+        _orig_tp_init = _tp_manager.TpTrainingManager.__init__
+
+        def _tp_init_keep_rng(self, *args, **kwargs):
+            acc = _get_acc()
+            real_set = acc.set_rng_state
+            acc.set_rng_state = lambda *a, **k: None
+            try:
+                _orig_tp_init(self, *args, **kwargs)
+            finally:
+                acc.set_rng_state = real_set
+
+        _tp_manager.TpTrainingManager.__init__ = _tp_init_keep_rng
+    except (ImportError, AttributeError):
+        pass
+
     def _positive_norm(norm):
         # Under payload-free simulation the gradient norm is garbage: it comes
         # from a GPU tensor whose value is arbitrary and unstable across reads
@@ -915,10 +938,10 @@ def _log_step_cpu(step: int) -> None:
     import json
     import socket
     if _STEP_LOG is None:
-        _STEP_LOG = open(os.path.join(d, f"cpu_{socket.gethostname()}_{os.getpid()}.jsonl"), "a", buffering=1)
+        _STEP_LOG = open(os.path.join(d, f"cpu_{_host_name()}_{os.getpid()}.jsonl"), "a", buffering=1)
     _STEP_LOG.write(json.dumps({
         "rank": int(os.environ.get("RANK", -1)), "local_rank": int(os.environ.get("LOCAL_RANK", -1)),
-        "hostname": socket.gethostname(), "pid": os.getpid(), "step": int(step),
+        "hostname": _host_name(), "pid": os.getpid(), "step": int(step),
         "process_time_s": _time.process_time(),
         "wall_s": _time_perf_counter_real(),
     }) + "\n")
@@ -927,6 +950,34 @@ def _log_step_cpu(step: int) -> None:
 def _time_perf_counter_real() -> float:
     # phantora_utils replaces time.perf_counter with the simulated clock; keep the real one here
     return _perf_counter() if os.environ.get("PHANTORA") is not None else _time.perf_counter()
+
+
+def _host_name() -> str:
+    """The simulated host: PHANTORA_HOSTNAME (several simulated hosts in one container) or the host name."""
+    import socket
+    return os.environ.get("PHANTORA_HOSTNAME") or socket.gethostname()
+
+
+_SYNC_AT_EXIT = False
+
+
+def _sync_at_exit_once() -> None:
+    """At exit, wait until this process's GPU work, including the marker that closes the last step, has
+    been simulated. Otherwise a rank can exit while its last markers are still queued in the simulator,
+    which nothing drives once every rank has exited: the step they close then has no end (lite output) or
+    a wrong one. Simulated times are unchanged; the process only waits."""
+    global _SYNC_AT_EXIT
+    if _SYNC_AT_EXIT:
+        return
+    _SYNC_AT_EXIT = True
+    import atexit
+
+    def sync():
+        try:
+            torch.cuda.synchronize()
+        except Exception:  # noqa: BLE001 (exiting anyway)
+            pass
+    atexit.register(sync)
 
 
 def mark_step(step: int) -> None:
@@ -941,6 +992,7 @@ def mark_step(step: int) -> None:
     if os.environ.get("PHANTORA") is None:
         return
     _log_step_cpu(step)
+    _sync_at_exit_once()
     lib = ctypes.CDLL("libcuda.so.1")
     ptr = torch.cuda.current_stream().cuda_stream
     if ptr:

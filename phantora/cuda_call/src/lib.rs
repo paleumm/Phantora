@@ -220,6 +220,21 @@ pub enum CudaCall {
         lib_path: String,
         name: String,
     },
+
+    /// Virtual data parallel (tests/phantora_vtp.py): a ring collective of `n` members over the
+    /// hosts host-(j + k * stride), k = 0 .. n-1, where host-j sends this call. Only host-j runs a
+    /// process: the others are copies of it, so the whole ring starts when this stream reaches it.
+    /// `kind`: 0 all-reduce, 1 all-gather, 2 reduce-scatter, 3 broadcast (root = host-j); `bytes`
+    /// as an NCCL call's count x dtype size. The ring is issued `mult` times side by side (the
+    /// TP indices of a virtual TP group). Sent by `phantora_virtual_ring`.
+    VirtualRing {
+        stream: CudaStream,
+        kind: u8,
+        bytes: usize,
+        n: u32,
+        stride: i32,
+        mult: u32,
+    },
 }
 
 impl CudaCall {

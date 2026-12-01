@@ -141,6 +141,12 @@ pub struct Flow {
     /// Patched field. Used when combined with network load balancer to determine the path among
     /// multiple network links.
     pub udp_src_port: Option<u16>,
+    /// Identical copies of this flow between other hosts (virtual data parallel): (src, dst) each.
+    /// The model runs them as ONE flow with one rate: every link of every copy's route is charged
+    /// once per copy that crosses it, so a link shared by m copies carries m x the flow's rate. Exact
+    /// when the copies would get equal rates anyway (symmetric copies on a symmetric network).
+    #[serde(default)]
+    pub mirrors: Vec<(String, String)>,
 }
 
 impl Hash for Flow {
@@ -170,6 +176,7 @@ impl Flow {
             vsrc: None,
             vdst: None,
             udp_src_port: None,
+            mirrors: Vec::new(),
         }
     }
 }

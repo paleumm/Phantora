@@ -174,6 +174,16 @@ thread_local! {
     }
 }
 
+/// The simulated host this process runs on: PHANTORA_HOSTNAME when set (several simulated hosts in one
+/// container), else the machine's host name (one container per simulated host).
+static HOST_NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    env::var("PHANTORA_HOSTNAME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| {
+        hostname::get().map_or(String::from("UNKNOWN_HOST"), |s| {
+            s.into_string().unwrap_or(String::from("UNKNOWN_HOST"))
+        })
+    })
+});
+
 fn send_to_simulator(curr_sim_time: i64, call: CudaCall) {
     THIS_SOCKET.with(|_| {}); // create recv socket before sending
 
@@ -181,9 +191,7 @@ fn send_to_simulator(curr_sim_time: i64, call: CudaCall) {
     let msg = CudaCallMsg {
         id: ResponseId {
             host: HostId {
-                hostname: hostname::get().map_or(String::from("UNKNOWN_HOST"), |s| {
-                    s.into_string().unwrap_or(String::from("UNKNOWN_HOST"))
-                }),
+                hostname: HOST_NAME.clone(),
                 pid: process::id(),
             },
             tid,
@@ -446,6 +454,27 @@ pub extern "C" fn cuda_add_latency(device: i32, stream: i32, latency: i64) {
         CudaStream { device, id: stream },
         latency,
     ));
+}
+
+/// Virtual data parallel: see CudaCall::VirtualRing.
+#[no_mangle]
+pub extern "C" fn phantora_virtual_ring(
+    device: i32,
+    stream: i32,
+    kind: i32,
+    bytes: u64,
+    n: i32,
+    stride: i32,
+    mult: i32,
+) {
+    send_cuda_call(CudaCall::VirtualRing {
+        stream: CudaStream { device, id: stream },
+        kind: kind as u8,
+        bytes: bytes as usize,
+        n: n.max(1) as u32,
+        stride,
+        mult: mult.max(1) as u32,
+    });
 }
 
 #[no_mangle]

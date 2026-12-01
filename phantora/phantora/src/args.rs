@@ -15,6 +15,11 @@ pub struct Args {
     #[arg(long)]
     pub timeline_file: Option<path::PathBuf>,
 
+    /// Write only step markers and flows between hosts, with their spans, as text (see
+    /// timeline::LiteLog): enough for step times and network bytes, without the full timeline.
+    #[arg(long)]
+    pub lite_file: Option<path::PathBuf>,
+
     /// Fixed latency added to every NCCL collective, in microseconds (default 0 = off).
     #[arg(long = "nccl-base-latency-us", default_value_t = 0.0)]
     pub nccl_base_latency_us: f64,

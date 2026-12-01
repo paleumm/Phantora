@@ -66,6 +66,9 @@ def causal_lm_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     )
 
 
+VIRTUAL_TP = bool(os.environ.get("PHANTORA_VIRTUAL_TP"))
+
+
 def build_pipeline_model(args: argparse.Namespace) -> PipelineModule:
     config = LlamaConfig(
         vocab_size=args.vocab_size,
@@ -114,7 +117,7 @@ def build_pipeline_model(args: argparse.Namespace) -> PipelineModule:
         llama.lm_head,
     ]
     topology = None
-    if args.tensor_parallel_size > 1:
+    if args.tensor_parallel_size > 1 and not VIRTUAL_TP:
         topology = PipeModelDataParallelTopology(
             num_pp=args.pipeline_parallel_size,
             num_mp=args.tensor_parallel_size,
@@ -232,6 +235,12 @@ def main(args: argparse.Namespace) -> None:
 
     deepspeed.init_distributed()
     install_phantora_deepspeed_patches()
+    if VIRTUAL_TP:
+        # One process per TP group, the other TP ranks are virtual (phantora_vtp.py; llama path only)
+        if args.model != "llama":
+            raise SystemExit("PHANTORA_VIRTUAL_TP: only the llama (AutoTP + pipeline) path is supported")
+        import phantora_vtp
+        phantora_vtp.install_deepspeed(args.tensor_parallel_size)
 
     world_size = dist.get_world_size()
     rank = dist.get_rank()
@@ -242,7 +251,8 @@ def main(args: argparse.Namespace) -> None:
         run_module(args, builders[args.model](args), rank)
         return
 
-    model_parallel_size = args.pipeline_parallel_size * args.tensor_parallel_size
+    # virtual TP: the real processes are pipe x data (the TP ranks of a group are one process)
+    model_parallel_size = args.pipeline_parallel_size * (1 if VIRTUAL_TP else args.tensor_parallel_size)
     if world_size % model_parallel_size != 0:
         raise ValueError(
             "WORLD_SIZE must be divisible by "
