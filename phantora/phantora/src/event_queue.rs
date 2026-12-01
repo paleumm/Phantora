@@ -8,7 +8,7 @@ use std::cmp::{max, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
-use timeline::Timeline;
+use timeline::{LiteLog, Timeline};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
@@ -72,6 +72,7 @@ pub struct EventQueue {
     queue_counter: usize,
 
     timeline: Option<Timeline>,
+    lite: Option<LiteLog>,
 
     /// Earliest current time of any rank the server has heard from (us); set by the simulator.
     pub hosts_min_us: i64,
@@ -101,7 +102,11 @@ impl EventQueue {
                 )
             })
         });
+        let lite = crate::args::get_args().lite_file.as_ref().map(|f| {
+            LiteLog::new(f).unwrap_or_else(|e| panic!("create lite file {} failed: {}", f.to_string_lossy(), e))
+        });
         EventQueue {
+            lite,
             netsim,
             event_counter: 0,
             event_to_flow: HashMap::new(),
@@ -122,10 +127,16 @@ impl EventQueue {
         if let Some(timeline) = self.timeline.as_mut() {
             timeline.flush().unwrap();
         }
+        if let Some(lite) = self.lite.as_mut() {
+            lite.flush().unwrap();
+        }
         self.netsim.flush_record();
     }
 
     fn record_timeline_action(&mut self, id: EventId, action: Action) {
+        if let Some(lite) = self.lite.as_mut() {
+            lite.action(id, &action).unwrap();
+        }
         // Only save the action in memory when timeline is enabled
         // Action will appear only once in the timeline
         // An action may not have associated span either due to the span has a start_time == end_time,
@@ -138,6 +149,9 @@ impl EventQueue {
     }
 
     fn record_timeline_span(&mut self, id: EventId, start_time: i64, end_time: i64) {
+        if let Some(lite) = self.lite.as_mut() {
+            lite.span(id, start_time, end_time).unwrap();
+        }
         if let Some(timeline) = self.timeline.as_mut() {
             // A span of the save EventId can appear many times in the timeline
             // Only the last appearance is valid.
