@@ -174,6 +174,16 @@ thread_local! {
     }
 }
 
+/// The simulated host this process runs on: PHANTORA_HOSTNAME when set (several simulated hosts in one
+/// container), else the machine's host name (one container per simulated host).
+static HOST_NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    env::var("PHANTORA_HOSTNAME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| {
+        hostname::get().map_or(String::from("UNKNOWN_HOST"), |s| {
+            s.into_string().unwrap_or(String::from("UNKNOWN_HOST"))
+        })
+    })
+});
+
 fn send_to_simulator(curr_sim_time: i64, call: CudaCall) {
     THIS_SOCKET.with(|_| {}); // create recv socket before sending
 
@@ -181,9 +191,7 @@ fn send_to_simulator(curr_sim_time: i64, call: CudaCall) {
     let msg = CudaCallMsg {
         id: ResponseId {
             host: HostId {
-                hostname: hostname::get().map_or(String::from("UNKNOWN_HOST"), |s| {
-                    s.into_string().unwrap_or(String::from("UNKNOWN_HOST"))
-                }),
+                hostname: HOST_NAME.clone(),
                 pid: process::id(),
             },
             tid,

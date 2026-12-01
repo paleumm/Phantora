@@ -915,10 +915,10 @@ def _log_step_cpu(step: int) -> None:
     import json
     import socket
     if _STEP_LOG is None:
-        _STEP_LOG = open(os.path.join(d, f"cpu_{socket.gethostname()}_{os.getpid()}.jsonl"), "a", buffering=1)
+        _STEP_LOG = open(os.path.join(d, f"cpu_{_host_name()}_{os.getpid()}.jsonl"), "a", buffering=1)
     _STEP_LOG.write(json.dumps({
         "rank": int(os.environ.get("RANK", -1)), "local_rank": int(os.environ.get("LOCAL_RANK", -1)),
-        "hostname": socket.gethostname(), "pid": os.getpid(), "step": int(step),
+        "hostname": _host_name(), "pid": os.getpid(), "step": int(step),
         "process_time_s": _time.process_time(),
         "wall_s": _time_perf_counter_real(),
     }) + "\n")
@@ -927,6 +927,12 @@ def _log_step_cpu(step: int) -> None:
 def _time_perf_counter_real() -> float:
     # phantora_utils replaces time.perf_counter with the simulated clock; keep the real one here
     return _perf_counter() if os.environ.get("PHANTORA") is not None else _time.perf_counter()
+
+
+def _host_name() -> str:
+    """The simulated host: PHANTORA_HOSTNAME (several simulated hosts in one container) or the host name."""
+    import socket
+    return os.environ.get("PHANTORA_HOSTNAME") or socket.gethostname()
 
 
 def mark_step(step: int) -> None:

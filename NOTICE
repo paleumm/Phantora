@@ -71,6 +71,11 @@ Simulator (phantora/)
   - Recorded replay: built with PHANTORA_NETSIM_RECORD=<path>, the network model
     records every call from the server and its result; netsim_replay feeds a
     recording to a fresh model and compares every result and completion time.
+  - Several simulated hosts in one container: PHANTORA_HOSTNAME=host-<k> names the simulated
+    host of a rank process; the stub reports it to the simulator, and its gethostname()
+    (stub/host.c, preloaded with the stub) returns it, so PyTorch's function tracer and
+    Python agree. Without the variable, the machine's host name as before. Used by
+    cluster-sim's worker mode (one long-lived container per slot).
   - Lite output (--lite-file <path>): instead of the full timeline, the server writes
     step markers and flows between hosts with their spans as text (timeline::LiteLog;
     a rollback rewrites a span, the last one counts). Enough for step times and network
