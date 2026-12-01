@@ -1,3 +1,4 @@
+import os
 from phantora_utils import (
     disable_function_tracer,
     enable_function_tracer,
@@ -11,6 +12,10 @@ install_phantora_torchtitan_patches()
 # Must run before the model is built (the MoE dispatch hook is captured at
 # parallelize time); no-op for dense models / non-MoE runs.
 install_phantora_torchtitan_moe_patches()
+if os.environ.get("PHANTORA_VIRTUAL_TP"):
+    # One process per TP group, the other TP ranks are virtual (phantora_vtp.py; dense models only)
+    import phantora_vtp
+    phantora_vtp.install_torchtitan()
 
 import torch
 from torchtitan.tools.logging import init_logger

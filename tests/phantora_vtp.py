@@ -108,6 +108,12 @@ class VirtualTPGroup(dist.ProcessGroup):
 
     def __init__(self):
         super().__init__(0, V)
+        self._vtp_name = "phantora_vtp"
+
+    @property
+    def group_name(self):
+        # ProcessGroup.group_name comes from a backend, and this group has none
+        return self._vtp_name
 
     def allreduce(self, tensors, opts=None):
         return _charge("allreduce", sum(_nbytes(t) for t in tensors))
@@ -150,7 +156,7 @@ def _register(group):
     c10d._world.pg_group_ranks[group] = ranks
     c10d._world.pg_map[group] = ("nccl", None)
     c10d._world.pg_names[group] = f"phantora_vtp_{me}"
-    group._set_group_name(f"phantora_vtp_{me}")
+    group._vtp_name = f"phantora_vtp_{me}"
 
 
 def _replicate_p2p():
@@ -225,6 +231,55 @@ class _Multi:
         return getattr(self._first, name)
 
 
+def _wrap(fn):
+    """A torch.distributed collective that adds the missing ring latency on TP-inclusive groups and issues
+    copies on the clones of per-TP-index groups (see _CLONES / _TP_INCLUSIVE)."""
+    import inspect
+    sig = inspect.signature(fn)
+
+    def f(*args, **kwargs):
+        b = sig.bind(*args, **kwargs)
+        group = b.arguments.get("group")
+        gid = id(group if group is not None else dist.distributed_c10d._get_default_group())
+        if gid in _TP_INCLUSIVE:
+            n = group.size() if group is not None else dist.get_world_size()
+            return _issue_delayed(fn, args, kwargs, _extra_latency_us(fn.__name__, n),
+                                  sync=not b.arguments.get("async_op"))
+        clones = _CLONES.get(gid)
+        if not clones:
+            return fn(*args, **kwargs)
+        works = []
+        for c in clones:
+            b2 = sig.bind(*args, **kwargs)
+            b2.arguments["group"] = c
+            b2.arguments["async_op"] = True
+            works.append(fn(*b2.args, **b2.kwargs))
+        res = fn(*args, **kwargs)
+        if _CM_STACK:  # inside a coalescing block: waited with the block (Megatron's coalescing_manager)
+            _CM_STACK[-1].extend(works)
+            return res
+        if b.arguments.get("async_op"):
+            return _Multi(res, works)
+        for w in works:
+            w.wait()
+        return res
+    f.__wrapped__ = fn
+    return f
+
+
+_WRAPPED = False
+
+
+def _install_wrappers():
+    global _WRAPPED
+    if _WRAPPED:
+        return
+    _WRAPPED = True
+    for name in ("all_reduce", "all_gather_into_tensor", "reduce_scatter_tensor", "_all_gather_base",
+                 "_reduce_scatter_base"):
+        setattr(dist, name, _wrap(getattr(dist, name)))
+
+
 def _replicate_per_tp_index_collectives(ps):
     """Collectives of groups that exist once per TP index (data parallel, embedding) are issued V times:
     the original call, plus one async copy on each clone group. Waiting for the original also waits for the
@@ -279,41 +334,8 @@ def _replicate_per_tp_index_collectives(ps):
         by_ranks[key] = created[key]
         _CLONES[id(g)] = created[key]
 
-    def wrap(fn):
-        sig = inspect.signature(fn)
-
-        def f(*args, **kwargs):
-            b = sig.bind(*args, **kwargs)
-            group = b.arguments.get("group")
-            gid = id(group if group is not None else dist.distributed_c10d._get_default_group())
-            if gid in _TP_INCLUSIVE:
-                n = group.size() if group is not None else dist.get_world_size()
-                return _issue_delayed(fn, args, kwargs, _extra_latency_us(fn.__name__, n),
-                                      sync=not b.arguments.get("async_op"))
-            clones = _CLONES.get(gid)
-            if not clones:
-                return fn(*args, **kwargs)
-            works = []
-            for c in clones:
-                b2 = sig.bind(*args, **kwargs)
-                b2.arguments["group"] = c
-                b2.arguments["async_op"] = True
-                works.append(fn(*b2.args, **b2.kwargs))
-            res = fn(*args, **kwargs)
-            if _CM_STACK:  # inside a coalescing block: waited with the block (see cm below)
-                _CM_STACK[-1].extend(works)
-                return res
-            if b.arguments.get("async_op"):
-                return _Multi(res, works)
-            for w in works:
-                w.wait()
-            return res
-        f.__wrapped__ = fn
-        return f
-
-    for name in ("all_reduce", "all_gather_into_tensor", "reduce_scatter_tensor", "_all_gather_base",
-                 "_reduce_scatter_base"):
-        setattr(dist, name, wrap(getattr(dist, name)))
+    _install_wrappers()
+    wrap = _wrap
     # Megatron binds its bucket collectives at import time
     from megatron.core.distributed import param_and_grad_buffer as pgb
     pgb.dist_all_gather_func = wrap(pgb.dist_all_gather_func)
@@ -361,3 +383,102 @@ def initialize_model_parallel(parallel_state, tensor_model_parallel_size, **kw):
     n_cloned = _replicate_per_tp_index_collectives(ps)
     print(f"[phantora_vtp] rank {me}: virtual TP={V} (1 process per TP group), {n_cloned} group(s) cloned x{V}, "
           f"loopback {LOOPBACK_GBPS} Gbit/s, latency {BASE_US}+{HOP_US}/hop us", flush=True)
+
+
+# ---------------------------------------------------------------- TorchTitan
+# TorchTitan builds one DeviceMesh ("pp", "dp_replicate", "dp_shard", "cp", "tp"; tp innermost) and
+# slices it. With virtual TP the mesh keeps its full shape: this process sits at tp = 0 and the other
+# V-1 tp positions hold placeholder ranks (>= the real world size). Groups of all-real slices are created
+# as usual, plus V-1 clones each (they exist once per TP index in the real run); this process's tp slice
+# is the VirtualTPGroup, registered by name so DTensor's functional collectives resolve it; slices of
+# placeholders only are skipped. FSDP2 then shards over the real data-parallel groups, and DTensor's TP
+# collectives are charged by VirtualTPGroup.
+
+_VTP_GROUP = None
+
+
+def _virtual_group():
+    global _VTP_GROUP
+    if _VTP_GROUP is None:
+        _VTP_GROUP = VirtualTPGroup()
+        _register(_VTP_GROUP)
+        torch._C._distributed_c10d._register_process_group(_VTP_GROUP.group_name, _VTP_GROUP)
+    return _VTP_GROUP
+
+
+def install_torchtitan():
+    """Call before TorchTitan's Trainer is built; needs --parallelism.tensor_parallel_degree = V."""
+    import torch.distributed.device_mesh as dm
+    import torchtitan.distributed.parallel_dims as pdm
+
+    DM = dm.DeviceMesh
+    real_world = lambda: dist.get_world_size()  # noqa: E731 (the real processes)
+
+    def has_placeholders(mesh):
+        return bool((mesh.mesh >= real_world()).any())
+
+    orig_setup = DM._setup_world_group_and_device
+
+    def setup(self):
+        if has_placeholders(self):
+            return  # the default group and the device are set up already; the mesh is larger on purpose
+        return orig_setup(self)
+
+    orig_init = DM._init_process_groups
+
+    def init_process_groups(self, backend_override):
+        if not has_placeholders(self):
+            return orig_init(self, backend_override)
+        me, n = dist.get_rank(), real_world()
+        names = []
+        for d in range(self.mesh.ndim):
+            for dim_mesh in self.mesh.swapdims(-1, d).reshape(-1, self.mesh.size(d)):
+                ranks = dim_mesh.tolist()
+                real = [r for r in ranks if r < n]
+                if len(real) == len(ranks):  # all real: every process creates it, and its clones, in order
+                    g = dist.new_group(ranks=ranks)
+                    clones = [dist.new_group(ranks=ranks) for _ in range(V - 1)] if len(ranks) > 1 else []
+                    if me in ranks:
+                        names.append(g.group_name)
+                        if clones:
+                            _CLONES[id(g)] = clones
+                elif me in ranks:
+                    if len(real) != 1 or len(ranks) != V:
+                        raise RuntimeError(f"phantora_vtp: mesh dim {d} mixes real and placeholder ranks: {ranks}")
+                    names.append(_virtual_group().group_name)
+        self._dim_group_names = names
+
+    DM._setup_world_group_and_device = setup
+    DM._init_process_groups = init_process_groups
+
+    orig_idm = pdm.init_device_mesh
+
+    def init_device_mesh(device_type, mesh_shape, *, mesh_dim_names=None, **kw):
+        names, dims = list(mesh_dim_names or []), list(mesh_shape)
+        if not names or names[-1] != "tp" or dims[-1] != V:
+            return orig_idm(device_type, mesh_shape, mesh_dim_names=mesh_dim_names, **kw)
+        n = real_world()
+        _TP_INCLUSIVE.add(id(dist.distributed_c10d._get_default_group()))  # the world holds every TP rank
+        outer = dims[:-1]
+        mesh = torch.empty(dims, dtype=torch.int)
+        mesh[..., 0] = torch.arange(n, dtype=torch.int).view(outer) if outer else 0  # pure TP: one process
+        mesh[..., 1:] = (n + torch.arange(n * (V - 1), dtype=torch.int)).view(outer + [V - 1])
+        print(f"[phantora_vtp] rank {dist.get_rank()}: TorchTitan mesh {dict(zip(names, dims))}, tp virtual "
+              f"(1 process per TP group), loopback {LOOPBACK_GBPS} Gbit/s, latency {BASE_US}+{HOP_US}/hop us",
+              flush=True)
+        return DM(device_type, mesh, mesh_dim_names=tuple(names))
+
+    pdm.init_device_mesh = init_device_mesh
+
+    orig_post = pdm.ParallelDims.__post_init__
+
+    def post_init(self):
+        if self.tp != V:
+            raise SystemExit(f"PHANTORA_VIRTUAL_TP={V} needs --parallelism.tensor_parallel_degree={V} (got {self.tp})")
+        if self.ep > 1:
+            raise SystemExit("phantora_vtp: expert parallelism is not supported with virtual TP")
+        self.world_size *= V  # the simulated world: V GPUs per process
+        orig_post(self)
+
+    pdm.ParallelDims.__post_init__ = post_init
+    _install_wrappers()

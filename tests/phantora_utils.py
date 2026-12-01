@@ -935,6 +935,28 @@ def _host_name() -> str:
     return os.environ.get("PHANTORA_HOSTNAME") or socket.gethostname()
 
 
+_SYNC_AT_EXIT = False
+
+
+def _sync_at_exit_once() -> None:
+    """At exit, wait until this process's GPU work, including the marker that closes the last step, has
+    been simulated. Otherwise a rank can exit while its last markers are still queued in the simulator,
+    which nothing drives once every rank has exited: the step they close then has no end (lite output) or
+    a wrong one. Simulated times are unchanged; the process only waits."""
+    global _SYNC_AT_EXIT
+    if _SYNC_AT_EXIT:
+        return
+    _SYNC_AT_EXIT = True
+    import atexit
+
+    def sync():
+        try:
+            torch.cuda.synchronize()
+        except Exception:  # noqa: BLE001 (exiting anyway)
+            pass
+    atexit.register(sync)
+
+
 def mark_step(step: int) -> None:
     """Record a training-step boundary in the Phantora timeline.
 
@@ -947,6 +969,7 @@ def mark_step(step: int) -> None:
     if os.environ.get("PHANTORA") is None:
         return
     _log_step_cpu(step)
+    _sync_at_exit_once()
     lib = ctypes.CDLL("libcuda.so.1")
     ptr = torch.cuda.current_stream().cuda_stream
     if ptr:

@@ -106,7 +106,13 @@ Tests and tools (tests/)
     ring of V GPUs; point-to-point and data-parallel/embedding collectives are issued
     V times (on V groups with the same members); collectives on groups that contain
     TP get the ring latency of their V x larger real group. test_megatron.py uses it
-    when PHANTORA_VIRTUAL_TP is set (MoE refused).
+    when PHANTORA_VIRTUAL_TP is set (MoE refused). TorchTitan (install_torchtitan(), used by
+    test_torchtitan.py): the device mesh keeps its full shape with placeholder ranks at
+    tp > 0; groups of all-real slices get V-1 clones, this process's tp slice is the
+    virtual group (registered by name for DTensor's functional collectives).
+  - phantora_utils.py: at exit, a process that called mark_step() synchronizes first, so
+    the marker closing the last step is simulated before it leaves (once every rank has
+    exited nothing drives the simulator, and those markers were lost or late).
   - perfdb/bench.py: Generic op timing (schema-aligned arguments, crash-isolated
     worker, complex dtypes).
     Accuracy fixes (measured against real A100 runs): optional distinct operand
